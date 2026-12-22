@@ -15,6 +15,7 @@ Supports:
 
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
 from datetime import datetime
@@ -22,8 +23,9 @@ from typing import Optional
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -74,6 +76,133 @@ class _AbsoluteTimeAxis(pg.AxisItem):
         return out
 
 
+class _CurrentViewBox(pg.ViewBox):
+    """ViewBox supporting Shift+Left-Drag selection and notifying on manual pan/zoom."""
+
+    selection_dragged = Signal(float, float)
+    user_panned_or_zoomed = Signal()
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._shift_selecting = False
+        self._drag_start_x = 0.0
+
+    def mouseDragEvent(self, ev, axis=None):  # noqa: N802 (Qt/PyQtGraph API)
+        is_shift_left = (
+            ev.button() == Qt.MouseButton.LeftButton
+            and bool(ev.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        )
+        if is_shift_left or self._shift_selecting:
+            ev.accept()
+            if ev.isStart():
+                self._shift_selecting = True
+                self._drag_start_x = float(self.mapSceneToView(ev.buttonDownScenePos()).x())
+            cur_x = float(self.mapSceneToView(ev.scenePos()).x())
+            lo, hi = (self._drag_start_x, cur_x) if self._drag_start_x <= cur_x else (cur_x, self._drag_start_x)
+            self.selection_dragged.emit(lo, hi)
+            if ev.isFinish():
+                self._shift_selecting = False
+            return
+        self.user_panned_or_zoomed.emit()
+        super().mouseDragEvent(ev, axis=axis)
+
+    def wheelEvent(self, ev, axis=None):  # noqa: N802 (Qt/PyQtGraph API)
+        self.user_panned_or_zoomed.emit()
+        super().wheelEvent(ev, axis=axis)
+
+
+class _FloatArrayBuffer:
+    """Compact growable NumPy float64 buffer with O(1) slice view and peak-preserving compaction."""
+
+    def __init__(self, initial_capacity: int = 4096, max_points: int = 200_000) -> None:
+        self._max_points = max(16, int(max_points))
+        self._buf = np.empty(max(16, initial_capacity), dtype=np.float64)
+        self._n = 0
+
+    def __len__(self) -> int:
+        return self._n
+
+    def clear(self) -> None:
+        self._n = 0
+
+    def view(self) -> np.ndarray:
+        return self._buf[: self._n]
+
+    def _ensure_capacity(self, needed: int) -> None:
+        if needed <= self._buf.size:
+            return
+        new_cap = min(max(needed, self._buf.size * 2), max(needed, self._max_points))
+        new_buf = np.empty(new_cap, dtype=np.float64)
+        new_buf[: self._n] = self._buf[: self._n]
+        self._buf = new_buf
+
+    def append(self, value: float) -> None:
+        self._ensure_capacity(self._n + 1)
+        self._buf[self._n] = value
+        self._n += 1
+
+    def extend(self, values: np.ndarray) -> None:
+        m = int(values.size)
+        if m == 0:
+            return
+        self._ensure_capacity(self._n + m)
+        self._buf[self._n : self._n + m] = values
+        self._n += m
+
+    def replace_with(self, values: np.ndarray) -> None:
+        m = int(values.size)
+        if m > self._buf.size:
+            self._buf = np.empty(max(m, 16), dtype=np.float64)
+        self._buf[:m] = values
+        self._n = m
+
+
+def _downsample_peak_envelope(
+    t_arr: np.ndarray,
+    y_arr: np.ndarray,
+    max_points: int,
+    dig_arr: Optional[np.ndarray] = None,
+) -> tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    """Downsample arrays to <= max_points using a chronological peak-preserving min/max envelope."""
+    n = int(t_arr.size)
+    if n <= max_points or max_points < 4:
+        return t_arr, y_arr, dig_arr
+    buckets = max_points // 2
+    step = n // buckets
+    if step < 2:
+        return t_arr, y_arr, dig_arr
+    usable = buckets * step
+    t_trim = t_arr[:usable].reshape(buckets, step)
+    y_trim = y_arr[:usable].reshape(buckets, step)
+    rows = np.arange(buckets)
+    if np.all(np.isfinite(y_trim)):
+        idx_min = np.argmin(y_trim, axis=1)
+        idx_max = np.argmax(y_trim, axis=1)
+    else:
+        safe_min = np.where(np.isfinite(y_trim), y_trim, np.inf)
+        safe_max = np.where(np.isfinite(y_trim), y_trim, -np.inf)
+        idx_min = np.argmin(safe_min, axis=1)
+        idx_max = np.argmax(safe_max, axis=1)
+    val_min = y_trim[rows, idx_min]
+    val_max = y_trim[rows, idx_max]
+    t_min = t_trim[rows, idx_min]
+    t_max = t_trim[rows, idx_max]
+    # Emit each bucket's min and max in true chronological order (prevents diagonal sawtooth slashes)
+    min_first = idx_min <= idx_max
+    t_out = np.empty(buckets * 2, dtype=np.float64)
+    y_out = np.empty(buckets * 2, dtype=np.float64)
+    t_out[0::2] = np.where(min_first, t_min, t_max)
+    t_out[1::2] = np.where(min_first, t_max, t_min)
+    y_out[0::2] = np.where(min_first, val_min, val_max)
+    y_out[1::2] = np.where(min_first, val_max, val_min)
+    d_out: Optional[np.ndarray] = None
+    if dig_arr is not None and dig_arr.size >= usable:
+        d_trim = dig_arr[:usable].reshape(buckets, step)
+        d_or = np.bitwise_or.reduce(d_trim, axis=1)
+        d_out = np.repeat(d_or, 2)
+    return t_out, y_out, d_out
+
+
 def _stat_label(title: str, parent: QWidget) -> tuple[QWidget, QLabel]:
     box = QFrame(parent)
     box.setProperty("role", "kpi_card")
@@ -107,10 +236,35 @@ class TelemetryPlotsWidget(QWidget):
         self._cap_vals_mah: deque[float] = deque(maxlen=max_points)
         self._dig_vals: deque[int] = deque(maxlen=max_points)
 
+        # Full-run history for Discharge Curves tab (Voltage Setpoint, SOC, Capacity)
+        # so the beginning of the curve is never evicted by the rolling live buffer.
+        self._curve_t_vals: list[float] = []
+        self._curve_v_vals: list[float] = []
+        self._curve_soc_vals: list[float] = []
+        self._curve_cap_vals_mah: list[float] = []
+        self._curve_min_dt_s: float = 0.25
+
+        self._max_wf_points = 400_000
+        self._wf_t = _FloatArrayBuffer(initial_capacity=16384, max_points=self._max_wf_points)
+        self._wf_i = _FloatArrayBuffer(initial_capacity=16384, max_points=self._max_wf_points)
+        self._wf_dig_buf = np.empty(16384, dtype=np.uint8)
+        self._wf_dig_n = 0
+
+        # Exact batch-level series for accurate WINDOW (overall) & SELECTION stats
+        self._max_stats_points = 100_000
+        self._stats_t = _FloatArrayBuffer(initial_capacity=4096, max_points=self._max_stats_points)
+        self._stats_i_mean = _FloatArrayBuffer(initial_capacity=4096, max_points=self._max_stats_points)
+        self._stats_i_max = _FloatArrayBuffer(initial_capacity=4096, max_points=self._max_stats_points)
+        self._stats_v = _FloatArrayBuffer(initial_capacity=4096, max_points=self._max_stats_points)
+
         self._current_unit: str = "uA"   # "uA" or "mA"
         self._charge_unit: str = "uAh"   # "uAh" or "mAh"
         self._lock_y_axis: bool = False
         self._time_window_s: Optional[float] = None  # None = show all
+        self._follow_live: bool = True
+        self._syncing_overview: bool = False
+        self._show_digital_strip: bool = True
+        self._show_minimap: bool = True
         self._active_digital_channels: set[int] = {0, 1}
         self._last_epoch_start_s: float = time.time()
         self._sample_rate_hz: float = 0.0
@@ -146,23 +300,53 @@ class TelemetryPlotsWidget(QWidget):
 
         self.rate_lbl = QLabel("Rate: -- kS/s", logger_tab)
         self.rate_lbl.setProperty("role", "muted")
-        self.rate_lbl.setStyleSheet("font-size: 10px; font-weight: 600;")
+        self.rate_lbl.setFixedWidth(116)
+        self.rate_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.rate_lbl.setStyleSheet(
+            "font-family: 'Consolas', 'Cascadia Mono', 'Menlo', monospace; font-size: 10px; font-weight: 600;"
+        )
         self.rate_lbl.setToolTip("Actual measured sample rate (Nordic PPK2 hardware rate: 100 kS/s)")
         toolbar.addWidget(self.rate_lbl)
 
         toolbar.addStretch()
-        self._window_buttons: list[QPushButton] = []
-        for label, secs in (("1s", 1.0), ("5s", 5.0), ("10s", 10.0), ("30s", 30.0), ("1min", 60.0), ("All", None)):
+        self._window_buttons: dict[Optional[float], QPushButton] = {}
+        for label, secs in (
+            ("100ms", 0.1),
+            ("1s", 1.0),
+            ("5s", 5.0),
+            ("10s", 10.0),
+            ("30s", 30.0),
+            ("1min", 60.0),
+            ("All", None),
+        ):
             btn = QPushButton(label, logger_tab)
             btn.setProperty("role", "compact")
             btn.clicked.connect(lambda _checked=False, s=secs: self.set_time_window(s))
             toolbar.addWidget(btn)
-            self._window_buttons.append(btn)
+            self._window_buttons[secs] = btn
 
         toolbar.addStretch()
-        dig_lbl = QLabel("D:", logger_tab)
-        dig_lbl.setProperty("role", "muted")
-        toolbar.addWidget(dig_lbl)
+        self.minimap_btn = QPushButton("Minimap", logger_tab)
+        self.minimap_btn.setCheckable(True)
+        self.minimap_btn.setChecked(True)
+        self.minimap_btn.setProperty("role", "compact")
+        self.minimap_btn.setToolTip("Show or hide the full-capture overview minimap below the graph.")
+        self.minimap_btn.toggled.connect(self._on_toggle_minimap)
+        toolbar.addWidget(self.minimap_btn)
+
+        self.screenshot_btn = QPushButton("Screenshot", logger_tab)
+        self.screenshot_btn.setProperty("role", "compact")
+        self.screenshot_btn.setToolTip("Save the current Data Logger view as a PNG screenshot.")
+        self.screenshot_btn.clicked.connect(self._on_save_screenshot)
+        toolbar.addWidget(self.screenshot_btn)
+
+        self.dig_master_btn = QPushButton("D:", logger_tab)
+        self.dig_master_btn.setCheckable(True)
+        self.dig_master_btn.setChecked(True)
+        self.dig_master_btn.setProperty("role", "compact")
+        self.dig_master_btn.setToolTip("Show or hide all digital logic channels (D0–D7).")
+        self.dig_master_btn.toggled.connect(self._on_toggle_digital_strip)
+        toolbar.addWidget(self.dig_master_btn)
         self._dig_buttons: dict[int, QPushButton] = {}
         for ch in range(8):
             b = QPushButton(str(ch), logger_tab)
@@ -177,25 +361,38 @@ class TelemetryPlotsWidget(QWidget):
 
         logger_lay.addLayout(toolbar)
 
-        # Hero Current Plot with draggable LinearRegionItem selection
+        # Hero Current Plot with Shift+Drag LinearRegionItem selection
         self._current_x_axis = _AbsoluteTimeAxis("bottom")
+        self._current_vb = _CurrentViewBox()
+        self._current_vb.selection_dragged.connect(self._on_shift_drag_selection)
+        self._current_vb.user_panned_or_zoomed.connect(self._on_user_interacted_with_main_plot)
         self.current_plot = pg.PlotWidget(
-            title="Current Consumption vs Time",
+            title="Current Consumption vs Time  (Shift+Drag to select)",
             axisItems={"bottom": self._current_x_axis},
+            viewBox=self._current_vb,
         )
         self.current_plot.setLabel("left", "Current", units="µA")
         self.current_plot.setLabel("bottom", "Time", units="s")
+        # Mouse dragging pans left/right along Time only; Y auto-scales to visible window unless locked
+        self.current_plot.setMouseEnabled(x=True, y=False)
+        self.current_plot.enableAutoRange(axis=pg.ViewBox.YAxis, enable=False)
         self._current_curve = self.current_plot.plot(
             [], [],
-            pen=pg.mkPen(palette.current_line, width=1.8),
+            pen=pg.mkPen(palette.current_line, width=1.4),
         )
         self._current_curve.setDownsampling(auto=True, method="peak")
         self._current_curve.setClipToView(True)
-        self._selection_region = pg.LinearRegionItem(values=[0.0, 1.0], brush=pg.mkBrush(56, 189, 248, 45))
+        self._selection_region = pg.LinearRegionItem(
+            values=[0.0, 1.0],
+            brush=pg.mkBrush(148, 163, 184, 55),
+            pen=pg.mkPen("#94a3b8", width=1.4, style=Qt.PenStyle.DashLine),
+            hoverPen=pg.mkPen(palette.accent, width=1.8),
+        )
         self._selection_region.setZValue(10)
         self._selection_region.setVisible(False)
         self._selection_region.sigRegionChanged.connect(self._recompute_selection_stats)
         self.current_plot.addItem(self._selection_region)
+        self.current_plot.sigXRangeChanged.connect(self._on_current_x_range_changed)
         logger_lay.addWidget(self.current_plot, stretch=6)
 
         # Compact adaptive Digital Channels strip (height scales with active channel count)
@@ -207,12 +404,42 @@ class TelemetryPlotsWidget(QWidget):
         self.logic_plot.setMouseEnabled(y=False)
         self._logic_curves: dict[int, pg.PlotDataItem] = {}
         for ch in range(8):
-            self._logic_curves[ch] = self.logic_plot.plot(
+            lc = self.logic_plot.plot(
                 [], [],
-                pen=pg.mkPen(LOGIC_CHANNEL_COLORS[ch], width=1.8),
+                pen=pg.mkPen(LOGIC_CHANNEL_COLORS[ch], width=1.6),
             )
+            lc.setDownsampling(auto=True, method="peak")
+            lc.setClipToView(True)
+            self._logic_curves[ch] = lc
         logger_lay.addWidget(self.logic_plot, stretch=0)
         self._update_logic_strip_geometry()
+
+        # Whole-capture overview/preview strip with draggable gray viewport box (nRF PP v4.4.1 style)
+        self.overview_plot = pg.PlotWidget()
+        self.overview_plot.setFixedHeight(56)
+        self.overview_plot.hideAxis("left")
+        self.overview_plot.hideAxis("bottom")
+        self.overview_plot.setMouseEnabled(x=False, y=False)
+        self.overview_plot.setMenuEnabled(False)
+        self.overview_plot.getViewBox().setDefaultPadding(0.02)
+        self.overview_plot.setToolTip("Full capture overview — drag or resize the gray box to pan/zoom, or click to jump.")
+        self._overview_curve = self.overview_plot.plot(
+            [], [],
+            pen=pg.mkPen(palette.current_line, width=1.1),
+        )
+        self._overview_region = pg.LinearRegionItem(
+            values=[0.0, 1.0],
+            brush=pg.mkBrush(148, 163, 184, 72),
+            pen=pg.mkPen("#94a3b8", width=1.2),
+            hoverBrush=pg.mkBrush(148, 163, 184, 96),
+            hoverPen=pg.mkPen(palette.accent, width=1.4),
+        )
+        self._overview_region.setZValue(10)
+        self._overview_region.setVisible(False)
+        self._overview_region.sigRegionChanged.connect(self._on_overview_region_changed)
+        self.overview_plot.addItem(self._overview_region)
+        self.overview_plot.scene().sigMouseClicked.connect(self._on_overview_clicked)
+        logger_lay.addWidget(self.overview_plot, stretch=0)
 
         # Ultra-compact WINDOW | SELECTION Stats strip
         stats_row = QHBoxLayout()
@@ -238,17 +465,18 @@ class TelemetryPlotsWidget(QWidget):
 
         sel_box = QHBoxLayout()
         sel_box.setSpacing(3)
-        sel_hdr = QLabel("SEL", logger_tab)
-        sel_hdr.setProperty("role", "muted")
-        sel_hdr.setStyleSheet("font-size: 9px; font-weight: 700; letter-spacing: 0.4px;")
+        self._sel_hdr = QLabel("SEL", logger_tab)
+        self._sel_hdr.setProperty("role", "muted")
+        self._sel_hdr.setStyleSheet("font-size: 9px; font-weight: 700; letter-spacing: 0.4px;")
+        self._sel_hdr.setFixedWidth(68)
         self.sel_select_all_btn = QPushButton("Select", logger_tab)
         self.sel_select_all_btn.setProperty("role", "compact")
-        self.sel_select_all_btn.setToolTip("Show draggable selection window across visible data.")
+        self.sel_select_all_btn.setToolTip("Show draggable selection window (or Shift+Drag directly on the chart).")
         self.sel_zoom_btn = QPushButton("Zoom", logger_tab)
         self.sel_zoom_btn.setProperty("role", "compact")
         self.sel_clear_btn = QPushButton("Clear", logger_tab)
         self.sel_clear_btn.setProperty("role", "compact")
-        sel_box.addWidget(sel_hdr)
+        sel_box.addWidget(self._sel_hdr)
         for attr, title in (
             ("_sel_avg_lbl", "avg"),
             ("_sel_max_lbl", "max"),
@@ -316,7 +544,14 @@ class TelemetryPlotsWidget(QWidget):
         curves_lay.addWidget(self.capacity_plot, 1, 1)
         self.tabs.addTab(curves_tab, "DISCHARGE CURVES")
 
-        self._plots = (self.voltage_plot, self.current_plot, self.soc_plot, self.capacity_plot, self.logic_plot)
+        self._plots = (
+            self.voltage_plot,
+            self.current_plot,
+            self.soc_plot,
+            self.capacity_plot,
+            self.logic_plot,
+            self.overview_plot,
+        )
         for p in self._plots:
             p.getAxis("left").enableAutoSIPrefix(False)
 
@@ -328,6 +563,7 @@ class TelemetryPlotsWidget(QWidget):
         self.sel_clear_btn.clicked.connect(self._on_clear_selection)
 
         self.apply_theme(palette)
+        self._style_window_buttons()
 
     @property
     def current_unit(self) -> str:
@@ -341,7 +577,43 @@ class TelemetryPlotsWidget(QWidget):
 
     def _on_lock_y_toggled(self, checked: bool) -> None:
         self._lock_y_axis = bool(checked)
-        self.current_plot.enableAutoRange(axis=pg.ViewBox.YAxis, enable=not self._lock_y_axis)
+        self.current_plot.enableAutoRange(axis=pg.ViewBox.YAxis, enable=False)
+        if not self._lock_y_axis:
+            self._auto_scale_visible_y()
+
+    def _auto_scale_visible_y(self, x_lo: Optional[float] = None, x_hi: Optional[float] = None) -> None:
+        """Auto-scale Current Y-axis to the peak within the visible X window (floor pinned at 0 if non-negative)."""
+        if self._lock_y_axis:
+            return
+        wf_t = self._wf_t.view()
+        wf_i = self._wf_i.view()
+        if wf_t.size == 0 or wf_i.size == 0:
+            return
+        if x_lo is None or x_hi is None:
+            vr_x = self.current_plot.viewRange()[0]
+            x_lo, x_hi = float(vr_x[0]), float(vr_x[1])
+        if not (math.isfinite(x_lo) and math.isfinite(x_hi) and x_hi > x_lo):
+            return
+        i0 = max(0, int(np.searchsorted(wf_t, x_lo, side="left")) - 1)
+        i1 = min(int(wf_t.size), int(np.searchsorted(wf_t, x_hi, side="right")) + 1)
+        if i1 <= i0:
+            i0, i1 = 0, int(wf_t.size)
+        slice_i = wf_i[i0:i1]
+        finite = slice_i[np.isfinite(slice_i)]
+        if finite.size == 0:
+            return
+        scale = 1000.0 if self._current_unit == "mA" else 1.0
+        y_min = float(np.min(finite)) / scale
+        y_max = float(np.max(finite)) / scale
+        min_span = 0.1 if self._current_unit == "mA" else 1.0
+        if y_min >= 0.0:
+            y_lo = 0.0
+            y_hi = max(y_max * 1.08, min_span)
+        else:
+            span = max(y_max - y_min, min_span)
+            y_lo = y_min - 0.08 * span
+            y_hi = y_max + 0.08 * span
+        self.current_plot.setYRange(y_lo, y_hi, padding=0.0)
 
     def _on_rel_abs_toggled(self, checked: bool) -> None:
         self._current_x_axis.absolute_mode = bool(checked)
@@ -369,8 +641,36 @@ class TelemetryPlotsWidget(QWidget):
                 "padding: 2px 4px; font-weight: 600; font-size: 11px; min-height: 20px;"
             )
 
+    def _on_toggle_minimap(self, visible: bool) -> None:
+        self._show_minimap = bool(visible)
+        self.overview_plot.setVisible(self._show_minimap)
+
+    def _on_toggle_digital_strip(self, visible: bool) -> None:
+        self._show_digital_strip = bool(visible)
+        for btn in self._dig_buttons.values():
+            btn.setEnabled(self._show_digital_strip)
+        self._update_logic_strip_geometry()
+        if self._show_digital_strip:
+            self.refresh()
+
+    def _on_save_screenshot(self) -> None:
+        default_name = f"ppk2_capture_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+        path_str, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Data Logger Screenshot",
+            default_name,
+            "PNG Image (*.png)",
+        )
+        if not path_str:
+            return
+        pixmap = self.tabs.widget(0).grab()
+        pixmap.save(path_str, "PNG")
+
     def _update_logic_strip_geometry(self) -> None:
         """Adapt logic plot height & Y-axis labels to exact count of enabled channels."""
+        if not self._show_digital_strip:
+            self.logic_plot.setVisible(False)
+            return
         active = sorted(self._active_digital_channels)
         count = len(active)
         if count == 0:
@@ -393,25 +693,156 @@ class TelemetryPlotsWidget(QWidget):
         self._update_logic_strip_geometry()
         self.refresh()
 
+    def _style_window_buttons(self) -> None:
+        for secs, btn in self._window_buttons.items():
+            active = self._follow_live and (self._time_window_s == secs)
+            if active:
+                btn.setStyleSheet(
+                    f"background-color: {self._palette.accent}; color: #0f172a; "
+                    f"border: 1px solid {self._palette.accent}; border-radius: 5px; "
+                    "padding: 2px 8px; font-weight: 700; font-size: 11px; min-height: 20px;"
+                )
+            else:
+                btn.setStyleSheet("")
+
+    def _on_user_interacted_with_main_plot(self) -> None:
+        if self._follow_live or self._time_window_s is not None:
+            self._follow_live = False
+            self._time_window_s = None
+            self._style_window_buttons()
+
+    def _on_shift_drag_selection(self, lo: float, hi: float) -> None:
+        if hi <= lo:
+            return
+        self._selection_region.setRegion((lo, hi))
+        if not self._selection_region.isVisible():
+            self._selection_region.setVisible(True)
+        self._recompute_selection_stats()
+
+    def _on_current_x_range_changed(self, _view, x_range) -> None:
+        if self._syncing_overview or len(self._wf_t) == 0:
+            return
+        lo, hi = float(x_range[0]), float(x_range[1])
+        if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
+            return
+        t_arr = self._wf_t.view()
+        t_min = float(t_arr[0])
+        t_max = float(t_arr[-1])
+        if t_max <= t_min:
+            return
+        c_lo = max(t_min, min(t_max, lo))
+        c_hi = max(c_lo, min(t_max, hi))
+        self._syncing_overview = True
+        try:
+            self._overview_region.setRegion((c_lo, c_hi))
+            if not self._overview_region.isVisible():
+                self._overview_region.setVisible(True)
+        finally:
+            self._syncing_overview = False
+        self._auto_scale_visible_y(lo, hi)
+
+    def _on_overview_region_changed(self) -> None:
+        if self._syncing_overview or len(self._wf_t) == 0:
+            return
+        lo, hi = self._overview_region.getRegion()
+        if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
+            return
+        t_arr = self._wf_t.view()
+        t_min, t_max = float(t_arr[0]), float(t_arr[-1])
+        lo = max(t_min, min(t_max, lo))
+        hi = max(lo + 1e-4, min(t_max, hi))
+        # User manually dragged/resized the preview window -> stay put instead of snapping live
+        self._follow_live = False
+        self._time_window_s = None
+        self._style_window_buttons()
+        self._syncing_overview = True
+        try:
+            self.current_plot.setXRange(lo, hi, padding=0.0)
+        finally:
+            self._syncing_overview = False
+        self._auto_scale_visible_y(lo, hi)
+
+    def _on_overview_clicked(self, event) -> None:
+        if len(self._wf_t) == 0 or event.button() != Qt.MouseButton.LeftButton:
+            return
+        vb = self.overview_plot.getViewBox()
+        if not vb.sceneBoundingRect().contains(event.scenePos()):
+            return
+        click_x = float(vb.mapSceneToView(event.scenePos()).x())
+        lo, hi = self._overview_region.getRegion()
+        if lo <= click_x <= hi:
+            return  # Clicking inside the box is for dragging it
+        t_arr = self._wf_t.view()
+        t_min, t_max = float(t_arr[0]), float(t_arr[-1])
+        span = max(0.01, hi - lo)
+        if span >= (t_max - t_min):
+            return
+        new_lo = max(t_min, min(t_max - span, click_x - span * 0.5))
+        new_hi = min(t_max, new_lo + span)
+        self._follow_live = False
+        self._time_window_s = None
+        self._style_window_buttons()
+        self._syncing_overview = True
+        try:
+            self._overview_region.setRegion((new_lo, new_hi))
+            self.current_plot.setXRange(new_lo, new_hi, padding=0.0)
+        finally:
+            self._syncing_overview = False
+        self._auto_scale_visible_y(new_lo, new_hi)
+
+    def _sync_overview_to_full_range(self, lo: float, hi: float) -> None:
+        if len(self._wf_t) == 0:
+            return
+        self._syncing_overview = True
+        try:
+            self._overview_region.setRegion((lo, hi))
+            if not self._overview_region.isVisible():
+                self._overview_region.setVisible(True)
+        finally:
+            self._syncing_overview = False
+
     def set_time_window(self, window_seconds: Optional[float]) -> None:
         """Limit visible X-axis window on Current chart (None = show all)."""
         self._time_window_s = window_seconds
-        if self._t_vals:
-            end_t = self._t_vals[-1]
+        self._follow_live = True
+        self._style_window_buttons()
+        t_arr = self._wf_t.view()
+        if t_arr.size:
+            t_min = float(t_arr[0])
+            end_t = float(t_arr[-1])
             if window_seconds is None:
-                self.current_plot.enableAutoRange(axis=pg.ViewBox.XAxis, enable=True)
-                self.current_plot.autoRange(padding=0.04)
+                lo = t_min
+                hi = max(t_min + 0.01, end_t)
             else:
-                self.current_plot.setXRange(max(0.0, end_t - window_seconds), end_t, padding=0.02)
+                lo = max(t_min, end_t - window_seconds)
+                hi = max(lo + 0.01, end_t)
+            self._syncing_overview = True
+            try:
+                self.current_plot.setXRange(lo, hi, padding=0.01)
+            finally:
+                self._syncing_overview = False
+            self._sync_overview_to_full_range(lo, hi)
+            self._auto_scale_visible_y(lo, hi)
 
     def _on_select_region_activate(self) -> None:
-        if not self._t_vals:
+        t_arr = self._wf_t.view()
+        if t_arr.size == 0:
             return
-        t0 = self._t_vals[0]
-        t1 = self._t_vals[-1]
-        span = max(0.1, t1 - t0)
+        # Default selection sits nicely inside the currently visible window
+        x_lo, x_hi = self.current_plot.viewRange()[0]
+        t0 = max(float(t_arr[0]), float(x_lo))
+        t1 = min(float(t_arr[-1]), float(x_hi))
+        if t1 <= t0:
+            t0, t1 = float(t_arr[0]), float(t_arr[-1])
+        span = max(0.01, t1 - t0)
         lo = t0 + 0.15 * span
         hi = t0 + 0.85 * span
+        # If the current view range was stale (e.g. default [0, 1]) and the inset misses data, use full capture
+        if np.count_nonzero((t_arr >= lo) & (t_arr <= hi)) == 0:
+            t0, t1 = float(t_arr[0]), float(t_arr[-1])
+            span = max(0.01, t1 - t0)
+            lo = t0 + 0.15 * span
+            hi = t0 + 0.85 * span
         self._selection_region.setRegion((lo, hi))
         self._selection_region.setVisible(True)
         self._recompute_selection_stats()
@@ -422,10 +853,19 @@ class TelemetryPlotsWidget(QWidget):
         lo, hi = self._selection_region.getRegion()
         if hi > lo:
             self._time_window_s = None
-            self.current_plot.setXRange(lo, hi, padding=0.02)
+            self._follow_live = False
+            self._style_window_buttons()
+            self._syncing_overview = True
+            try:
+                self.current_plot.setXRange(lo, hi, padding=0.01)
+            finally:
+                self._syncing_overview = False
+            self._sync_overview_to_full_range(lo, hi)
+            self._auto_scale_visible_y(lo, hi)
 
     def _on_clear_selection(self) -> None:
         self._selection_region.setVisible(False)
+        self._sel_hdr.setText("SEL")
         for lbl in (
             self._sel_avg_lbl,
             self._sel_max_lbl,
@@ -438,19 +878,24 @@ class TelemetryPlotsWidget(QWidget):
     def _compute_stats_slice(
         self,
         t_arr: np.ndarray,
-        i_ua: np.ndarray,
+        i_mean_ua: np.ndarray,
         v_arr: np.ndarray,
-    ) -> tuple[str, str, str, str, str]:
-        if t_arr.size == 0 or i_ua.size == 0:
-            return ("--", "--", "--", "--", "--")
-        finite_mask = np.isfinite(i_ua) & np.isfinite(t_arr)
+        i_max_ua: Optional[np.ndarray] = None,
+    ) -> tuple[str, str, str, str, str, float]:
+        if t_arr.size == 0 or i_mean_ua.size == 0:
+            return ("--", "--", "--", "--", "--", 0.0)
+        finite_mask = np.isfinite(i_mean_ua) & np.isfinite(t_arr)
         t_f = t_arr[finite_mask]
-        i_f = i_ua[finite_mask]
+        i_f = i_mean_ua[finite_mask]
         v_f = v_arr[finite_mask]
         if t_f.size == 0:
-            return ("--", "--", "--", "--", "--")
+            return ("--", "--", "--", "--", "--", 0.0)
+        if i_max_ua is not None and i_max_ua.size == t_arr.size:
+            im_f = i_max_ua[finite_mask]
+            max_ua = float(np.nanmax(im_f)) if np.any(np.isfinite(im_f)) else float(np.max(i_f))
+        else:
+            max_ua = float(np.max(i_f))
         avg_ua = float(np.mean(i_f))
-        max_ua = float(np.max(i_f))
         dt_s = float(max(0.0, t_f[-1] - t_f[0])) if t_f.size >= 2 else 0.0
         if t_f.size >= 2 and dt_s > 0:
             charge_mah = float(np.trapezoid(np.maximum(0.0, i_f) / 1000.0, t_f / 3600.0))
@@ -460,23 +905,50 @@ class TelemetryPlotsWidget(QWidget):
         else:
             charge_mah = 0.0
             energy_mwh = 0.0
+        dt_txt = f"{dt_s:.3f} s" if dt_s < 10.0 else f"{dt_s:.2f} s"
         return (
             format_current(avg_ua, force_unit=self._current_unit),
             format_current(max_ua, force_unit=self._current_unit),
-            f"{dt_s:.2f} s",
+            dt_txt,
             format_charge(charge_mah, force_unit=self._charge_unit),
             f"{energy_mwh:.4f} mWh" if energy_mwh >= 0.01 else f"{energy_mwh * 1000.0:.2f} µWh",
+            dt_s,
         )
 
     def _recompute_selection_stats(self) -> None:
-        if not self._selection_region.isVisible() or not self._t_vals:
+        if not self._selection_region.isVisible() or len(self._stats_t) == 0:
             return
         lo, hi = self._selection_region.getRegion()
-        t_arr = np.fromiter(self._t_vals, dtype=np.float64)
-        i_ua = np.fromiter(self._i_vals_ua, dtype=np.float64)
-        v_arr = np.fromiter(self._v_vals, dtype=np.float64)
+        if hi < lo:
+            lo, hi = hi, lo
+        t_arr = self._stats_t.view()
+        i_mean = self._stats_i_mean.view()
+        i_max = self._stats_i_max.view()
+        v_arr = self._stats_v.view()
         mask = (t_arr >= lo) & (t_arr <= hi)
-        avg_s, max_s, dt_s, q_s, e_s = self._compute_stats_slice(t_arr[mask], i_ua[mask], v_arr[mask])
+        if np.count_nonzero(mask) >= 1:
+            avg_s, max_s, dt_s, q_s, e_s, span = self._compute_stats_slice(
+                t_arr[mask], i_mean[mask], v_arr[mask], i_max[mask]
+            )
+        else:
+            # Fallback to high-res waveform samples if user dragged inside a single batch interval
+            wf_t = self._wf_t.view()
+            wf_i = self._wf_i.view()
+            wmask = (wf_t >= lo) & (wf_t <= hi)
+            if np.count_nonzero(wmask) == 0:
+                self._sel_hdr.setText(f"SEL Δ{max(0.0, hi - lo):.3f}s")
+                for lbl in (
+                    self._sel_avg_lbl,
+                    self._sel_max_lbl,
+                    self._sel_time_lbl,
+                    self._sel_charge_lbl,
+                    self._sel_energy_lbl,
+                ):
+                    lbl.setText("--")
+                return
+            w_v = np.full(int(np.count_nonzero(wmask)), float(v_arr[-1]) if v_arr.size else 3.0)
+            avg_s, max_s, dt_s, q_s, e_s, span = self._compute_stats_slice(wf_t[wmask], wf_i[wmask], w_v)
+        self._sel_hdr.setText(f"SEL Δ{span:.3f}s" if span < 10.0 else f"SEL Δ{span:.1f}s")
         self._sel_avg_lbl.setText(avg_s)
         self._sel_max_lbl.setText(max_s)
         self._sel_time_lbl.setText(dt_s)
@@ -487,7 +959,11 @@ class TelemetryPlotsWidget(QWidget):
         self._palette = palette
         for plot in self._plots:
             plot.setBackground(palette.bg_plot)
-            plot.showGrid(x=True, y=True, alpha=palette.grid_alpha)
+            if plot is self.overview_plot:
+                plot.showGrid(x=False, y=False)
+                plot.setStyleSheet(f"border: 1px solid {palette.border}; border-radius: 3px;")
+            else:
+                plot.showGrid(x=True, y=True, alpha=palette.grid_alpha)
             for axis_name in ("left", "bottom"):
                 axis = plot.getAxis(axis_name)
                 axis.setTextPen(pg.mkPen(palette.text_secondary))
@@ -497,21 +973,50 @@ class TelemetryPlotsWidget(QWidget):
                 title_item.setAttr("color", palette.text_primary)
         self._ref_curve.setPen(pg.mkPen(palette.ref_curve_line, width=2, style=Qt.PenStyle.DashLine))
         self._voltage_curve.setPen(pg.mkPen(palette.voltage_line, width=2.2))
-        self._current_curve.setPen(pg.mkPen(palette.current_line, width=1.8))
+        self._current_curve.setPen(pg.mkPen(palette.current_line, width=1.0))
+        self._overview_curve.setPen(pg.mkPen(palette.current_line, width=0.9))
         self._soc_curve.setPen(pg.mkPen(palette.soc_line, width=2.0))
         self._capacity_curve.setPen(pg.mkPen(palette.capacity_line, width=2.0))
+        sel_rgb = (148, 163, 184, 52) if palette.name == "dark" else (100, 116, 139, 48)
+        ov_rgb = (148, 163, 184, 72) if palette.name == "dark" else (100, 116, 139, 68)
+        edge_col = "#cbd5e1" if palette.name == "dark" else "#64748b"
+        self._selection_region.setBrush(pg.mkBrush(*sel_rgb))
+        for line in self._selection_region.lines:
+            line.setPen(pg.mkPen(edge_col, width=1.4, style=Qt.PenStyle.DashLine))
+            line.setHoverPen(pg.mkPen(palette.accent, width=1.8))
+        self._overview_region.setBrush(pg.mkBrush(*ov_rgb))
+        for line in self._overview_region.lines:
+            line.setPen(pg.mkPen(edge_col, width=1.1))
+            line.setHoverPen(pg.mkPen(palette.accent, width=1.5))
+        self._style_window_buttons()
         for ch in range(8):
-            self._logic_curves[ch].setPen(pg.mkPen(LOGIC_CHANNEL_COLORS[ch], width=1.8))
+            self._logic_curves[ch].setPen(pg.mkPen(LOGIC_CHANNEL_COLORS[ch], width=1.6))
             self._style_digital_button(ch, ch in self._active_digital_channels)
 
     def reset_view(self) -> None:
         """Reset zoom/pan on all plots to fit visible data cleanly."""
         self._time_window_s = None
-        for plot in (self.voltage_plot, self.current_plot, self.soc_plot, self.capacity_plot):
+        self._follow_live = True
+        self._style_window_buttons()
+        for plot in (self.voltage_plot, self.soc_plot, self.capacity_plot):
             plot.enableAutoRange(axis=pg.ViewBox.XYAxes, enable=True)
             plot.autoRange(padding=0.05)
         self.soc_plot.setYRange(0, 105)
         self.logic_plot.enableAutoRange(axis=pg.ViewBox.YAxis, enable=True)
+        self.overview_plot.enableAutoRange(axis=pg.ViewBox.XYAxes, enable=True)
+        self.overview_plot.autoRange(padding=0.02)
+        t_arr = self._wf_t.view()
+        if t_arr.size:
+            t_min, t_max = float(t_arr[0]), max(float(t_arr[0]) + 0.01, float(t_arr[-1]))
+            self._syncing_overview = True
+            try:
+                self.current_plot.setXRange(t_min, t_max, padding=0.01)
+            finally:
+                self._syncing_overview = False
+            self._sync_overview_to_full_range(t_min, t_max)
+            self._auto_scale_visible_y(t_min, t_max)
+        else:
+            self.current_plot.enableAutoRange(axis=pg.ViewBox.XAxis, enable=True)
 
     def _update_current_unit(self, peak_abs_ua: float) -> str:
         new_unit = "mA" if peak_abs_ua > 1000.0 else "uA"
@@ -551,6 +1056,18 @@ class TelemetryPlotsWidget(QWidget):
         self._soc_vals.clear()
         self._cap_vals_mah.clear()
         self._dig_vals.clear()
+        self._curve_t_vals.clear()
+        self._curve_v_vals.clear()
+        self._curve_soc_vals.clear()
+        self._curve_cap_vals_mah.clear()
+        self._curve_min_dt_s = 0.25
+        self._wf_t.clear()
+        self._wf_i.clear()
+        self._wf_dig_n = 0
+        self._stats_t.clear()
+        self._stats_i_mean.clear()
+        self._stats_i_max.clear()
+        self._stats_v.clear()
         self._last_epoch_start_s = time.time()
         self._current_x_axis.epoch_start_s = self._last_epoch_start_s
         self._logic_x_axis.epoch_start_s = self._last_epoch_start_s
@@ -562,6 +1079,8 @@ class TelemetryPlotsWidget(QWidget):
         self.rate_lbl.setText("Rate: -- kS/s")
         self._voltage_curve.setData([], [])
         self._current_curve.setData([], [])
+        self._overview_curve.setData([], [])
+        self._overview_region.setVisible(False)
         self._soc_curve.setData([], [])
         self._capacity_curve.setData([], [])
         self._position_marker.setData([], [])
@@ -581,7 +1100,106 @@ class TelemetryPlotsWidget(QWidget):
         if rate_hz > 0:
             # Smooth display readout slightly
             self._sample_rate_hz = rate_hz if self._sample_rate_hz <= 0 else (0.7 * self._sample_rate_hz + 0.3 * rate_hz)
-            self.rate_lbl.setText(f"Rate: {self._sample_rate_hz / 1000.0:.1f} kS/s")
+            self.rate_lbl.setText(f"Rate: {self._sample_rate_hz / 1000.0:5.1f} kS/s")
+
+    def _extend_wf_dig(self, values: np.ndarray) -> None:
+        m = int(values.size)
+        if m == 0:
+            return
+        needed = self._wf_dig_n + m
+        if needed > self._wf_dig_buf.size:
+            new_cap = min(max(needed, self._wf_dig_buf.size * 2), max(needed, self._max_wf_points))
+            new_buf = np.empty(new_cap, dtype=np.uint8)
+            new_buf[: self._wf_dig_n] = self._wf_dig_buf[: self._wf_dig_n]
+            self._wf_dig_buf = new_buf
+        self._wf_dig_buf[self._wf_dig_n : needed] = values
+        self._wf_dig_n = needed
+
+    def _append_waveform_chunk(
+        self,
+        t_chunk: np.ndarray,
+        i_chunk: np.ndarray,
+        dig_chunk: np.ndarray,
+    ) -> None:
+        self._wf_t.extend(t_chunk)
+        self._wf_i.extend(i_chunk)
+        self._extend_wf_dig(dig_chunk)
+        if len(self._wf_t) > self._max_wf_points:
+            target = self._max_wf_points // 2
+            t_comp, i_comp, d_comp = _downsample_peak_envelope(
+                self._wf_t.view(),
+                self._wf_i.view(),
+                max_points=target,
+                dig_arr=self._wf_dig_buf[: self._wf_dig_n],
+            )
+            self._wf_t.replace_with(t_comp)
+            self._wf_i.replace_with(i_comp)
+            if d_comp is not None:
+                m = int(d_comp.size)
+                if m > self._wf_dig_buf.size:
+                    self._wf_dig_buf = np.empty(m, dtype=np.uint8)
+                self._wf_dig_buf[:m] = d_comp
+                self._wf_dig_n = m
+
+    def _append_stats_point(
+        self,
+        elapsed_s: float,
+        mean_ua: float,
+        max_ua: float,
+        voltage_v: float,
+    ) -> None:
+        self._stats_t.append(elapsed_s)
+        self._stats_i_mean.append(mean_ua)
+        self._stats_i_max.append(max_ua)
+        self._stats_v.append(voltage_v)
+        if len(self._stats_t) > self._max_stats_points:
+            n = len(self._stats_t)
+            even_n = (n // 2) * 2
+            t_v = self._stats_t.view()[:even_n].reshape(-1, 2)
+            im_v = self._stats_i_mean.view()[:even_n].reshape(-1, 2)
+            ix_v = self._stats_i_max.view()[:even_n].reshape(-1, 2)
+            vv_v = self._stats_v.view()[:even_n].reshape(-1, 2)
+            self._stats_t.replace_with(t_v[:, 1].copy())
+            self._stats_i_mean.replace_with(np.mean(im_v, axis=1))
+            self._stats_i_max.replace_with(np.max(ix_v, axis=1))
+            self._stats_v.replace_with(vv_v[:, 1].copy())
+
+    def _append_curve_point(
+        self,
+        elapsed_s: float,
+        voltage_v: float,
+        soc_percent: float,
+        consumed_mah: float,
+    ) -> None:
+        """Record a point in the full-run discharge-curve history without losing t=0."""
+        n = len(self._curve_t_vals)
+        if n == 0 or n == 1:
+            self._curve_t_vals.append(elapsed_s)
+            self._curve_v_vals.append(voltage_v)
+            self._curve_soc_vals.append(soc_percent)
+            self._curve_cap_vals_mah.append(consumed_mah)
+            return
+
+        prev_v = self._curve_v_vals[-1]
+        v_changed = (voltage_v != prev_v) and not (math.isnan(voltage_v) and math.isnan(prev_v))
+        if v_changed or (elapsed_s - self._curve_t_vals[-2]) >= self._curve_min_dt_s:
+            self._curve_t_vals.append(elapsed_s)
+            self._curve_v_vals.append(voltage_v)
+            self._curve_soc_vals.append(soc_percent)
+            self._curve_cap_vals_mah.append(consumed_mah)
+            if len(self._curve_t_vals) > self._max_points:
+                # Keep t=0, every other interior sample, and the exact latest tip.
+                self._curve_t_vals = self._curve_t_vals[:-1:2] + [self._curve_t_vals[-1]]
+                self._curve_v_vals = self._curve_v_vals[:-1:2] + [self._curve_v_vals[-1]]
+                self._curve_soc_vals = self._curve_soc_vals[:-1:2] + [self._curve_soc_vals[-1]]
+                self._curve_cap_vals_mah = self._curve_cap_vals_mah[:-1:2] + [self._curve_cap_vals_mah[-1]]
+                self._curve_min_dt_s *= 2.0
+        else:
+            # Update the tip in place so the curve always reaches the current marker.
+            self._curve_t_vals[-1] = elapsed_s
+            self._curve_v_vals[-1] = voltage_v
+            self._curve_soc_vals[-1] = soc_percent
+            self._curve_cap_vals_mah[-1] = consumed_mah
 
     def append_point(
         self,
@@ -596,62 +1214,188 @@ class TelemetryPlotsWidget(QWidget):
             self._last_epoch_start_s = time.time() - elapsed_s
             self._current_x_axis.epoch_start_s = self._last_epoch_start_s
             self._logic_x_axis.epoch_start_s = self._last_epoch_start_s
+        v_val = voltage_v if voltage_v is not None else float("nan")
+        d_val = int(digital_mask) & 0xFF
         self._t_vals.append(elapsed_s)
-        self._v_vals.append(voltage_v if voltage_v is not None else float("nan"))
+        self._v_vals.append(v_val)
         self._i_vals_ua.append(current_ua)
         self._soc_vals.append(soc_percent)
         self._cap_vals_mah.append(consumed_mah)
-        self._dig_vals.append(int(digital_mask) & 0xFF)
+        self._dig_vals.append(d_val)
+        self._append_waveform_chunk(
+            np.array([elapsed_s], dtype=np.float64),
+            np.array([current_ua], dtype=np.float64),
+            np.array([d_val], dtype=np.uint8),
+        )
+        self._append_stats_point(elapsed_s, current_ua, current_ua, v_val)
+        self._append_curve_point(elapsed_s, v_val, soc_percent, consumed_mah)
+
+    def append_batch(
+        self,
+        elapsed_end_s: float,
+        voltage_v: Optional[float],
+        samples_ua: tuple[float, ...] | list[float] | np.ndarray,
+        mean_current_ua: float,
+        max_current_ua: float,
+        soc_percent: float,
+        consumed_mah: float,
+        digital_samples: tuple[int, ...] | list[int] | np.ndarray = (),
+        batch_dt_s: float = 0.02,
+        t_start_override: Optional[float] = None,
+    ) -> None:
+        """Ingest a high-resolution measurement batch with peak-preserving waveform downsampling."""
+        if not self._t_vals:
+            self._last_epoch_start_s = time.time() - elapsed_end_s
+            self._current_x_axis.epoch_start_s = self._last_epoch_start_s
+            self._logic_x_axis.epoch_start_s = self._last_epoch_start_s
+
+        v_val = voltage_v if voltage_v is not None else float("nan")
+        prev_t = float(self._wf_t.view()[-1]) if len(self._wf_t) else 0.0
+        end_t = max(prev_t, float(elapsed_end_s))
+
+        raw_i = samples_ua if isinstance(samples_ua, np.ndarray) else np.asarray(samples_ua, dtype=np.float64)
+        if raw_i.size >= 2:
+            if t_start_override is not None:
+                start_t = max(prev_t, float(t_start_override))
+                end_t = max(start_t, float(elapsed_end_s))
+                dt = max(1e-6, end_t - start_t)
+            else:
+                dt = max(0.0, min(float(batch_dt_s), max(0.0, end_t - prev_t) if prev_t > 0.0 else float(batch_dt_s)))
+                start_t = max(prev_t, end_t - dt)
+            raw_t = np.linspace(start_t, end_t, raw_i.size, dtype=np.float64)
+            if isinstance(digital_samples, np.ndarray) and digital_samples.size == raw_i.size:
+                raw_d = digital_samples.astype(np.uint8, copy=False)
+            elif len(digital_samples) == raw_i.size:
+                raw_d = np.asarray(digital_samples, dtype=np.uint8)
+            else:
+                mask_or = 0
+                if isinstance(digital_samples, np.ndarray) and digital_samples.size:
+                    mask_or = int(np.bitwise_or.reduce(digital_samples))
+                else:
+                    for b in digital_samples:
+                        mask_or |= int(b)
+                raw_d = np.full(raw_i.size, mask_or & 0xFF, dtype=np.uint8)
+            # Target ~0.5 ms peak-preserving resolution (max 160 pts/batch) for crisp BLE TX spikes
+            target_pts = max(8, min(160, int(round(max(dt, 0.004) / 0.0005)) * 2))
+            t_chunk, i_chunk, d_chunk = _downsample_peak_envelope(raw_t, raw_i, target_pts, raw_d)
+            dig_mask = int(np.bitwise_or.reduce(raw_d)) if raw_d.size else 0
+            self._append_waveform_chunk(
+                t_chunk,
+                i_chunk,
+                d_chunk if d_chunk is not None else np.zeros(t_chunk.size, dtype=np.uint8),
+            )
+        else:
+            dig_mask = 0
+            if isinstance(digital_samples, np.ndarray) and digital_samples.size:
+                dig_mask = int(np.bitwise_or.reduce(digital_samples))
+            else:
+                for b in digital_samples:
+                    dig_mask |= int(b)
+            dig_mask &= 0xFF
+            plot_i = max_current_ua if (max_current_ua > mean_current_ua * 2.0 and max_current_ua > 200.0) else mean_current_ua
+            self._append_waveform_chunk(
+                np.array([end_t], dtype=np.float64),
+                np.array([plot_i], dtype=np.float64),
+                np.array([dig_mask], dtype=np.uint8),
+            )
+
+        summary_i = max_current_ua if (max_current_ua > mean_current_ua * 2.0 and max_current_ua > 200.0) else mean_current_ua
+        self._t_vals.append(end_t)
+        self._v_vals.append(v_val)
+        self._i_vals_ua.append(summary_i)
+        self._soc_vals.append(soc_percent)
+        self._cap_vals_mah.append(consumed_mah)
+        self._dig_vals.append(dig_mask)
+        self._append_stats_point(end_t, mean_current_ua, max_current_ua, v_val)
+        self._append_curve_point(end_t, v_val, soc_percent, consumed_mah)
 
     def refresh(self) -> None:
-        """Push buffered arrays into PyQtGraph items and update window/selection stats."""
-        if not self._t_vals:
+        """Push buffered arrays into PyQtGraph items and update overview + window/selection stats."""
+        wf_t = self._wf_t.view()
+        if wf_t.size == 0:
             return
-        t_arr = np.fromiter(self._t_vals, dtype=np.float64)
-        v_arr = np.fromiter(self._v_vals, dtype=np.float64)
-        i_ua = np.fromiter(self._i_vals_ua, dtype=np.float64)
-        s_arr = np.fromiter(self._soc_vals, dtype=np.float64)
-        c_mah = np.fromiter(self._cap_vals_mah, dtype=np.float64)
-        d_arr = np.fromiter(self._dig_vals, dtype=np.int32)
+        wf_i = self._wf_i.view()
+        wf_d = self._wf_dig_buf[: self._wf_dig_n]
 
-        finite_i = i_ua[np.isfinite(i_ua)]
-        peak_i = float(np.max(np.abs(finite_i))) if finite_i.size else 0.0
+        st_t = self._stats_t.view()
+        st_im = self._stats_i_mean.view()
+        st_ix = self._stats_i_max.view()
+        st_v = self._stats_v.view()
+
+        ct_arr = np.asarray(self._curve_t_vals, dtype=np.float64)
+        cv_arr = np.asarray(self._curve_v_vals, dtype=np.float64)
+        cs_arr = np.asarray(self._curve_soc_vals, dtype=np.float64)
+        cc_mah = np.asarray(self._curve_cap_vals_mah, dtype=np.float64)
+
+        finite_wf_i = wf_i[np.isfinite(wf_i)]
+        peak_i = float(np.max(np.abs(finite_wf_i))) if finite_wf_i.size else 0.0
+        if st_ix.size:
+            finite_st_ix = st_ix[np.isfinite(st_ix)]
+            if finite_st_ix.size:
+                peak_i = max(peak_i, float(np.max(np.abs(finite_st_ix))))
         i_unit = self._update_current_unit(peak_i)
-        i_display = i_ua / 1000.0 if i_unit == "mA" else i_ua
+        i_display = wf_i / 1000.0 if i_unit == "mA" else wf_i
 
-        finite_c = c_mah[np.isfinite(c_mah)]
-        max_c = float(np.max(np.abs(finite_c))) if finite_c.size else 0.0
+        finite_cc = cc_mah[np.isfinite(cc_mah)]
+        max_c = float(np.max(np.abs(finite_cc))) if finite_cc.size else 0.0
         c_unit = self._update_charge_unit(max_c)
-        c_display = c_mah * 1000.0 if c_unit == "uAh" else c_mah
+        cc_display = cc_mah * 1000.0 if c_unit == "uAh" else cc_mah
 
-        self._voltage_curve.setData(t_arr, v_arr, connect="finite")
-        self._current_curve.setData(t_arr, i_display, connect="finite")
-        self._soc_curve.setData(t_arr, s_arr, connect="finite")
-        self._capacity_curve.setData(t_arr, c_display, connect="finite")
+        self._voltage_curve.setData(ct_arr, cv_arr, connect="finite")
+        self._current_curve.setData(wf_t, i_display, connect="finite")
+        self._soc_curve.setData(ct_arr, cs_arr, connect="finite")
+        self._capacity_curve.setData(ct_arr, cc_display, connect="finite")
 
-        if self._time_window_s is not None and t_arr.size:
-            end_t = float(t_arr[-1])
-            self.current_plot.setXRange(max(0.0, end_t - self._time_window_s), end_t, padding=0.02)
+        t_min = float(wf_t[0])
+        t_max = float(wf_t[-1])
 
-        last_v = v_arr[-1]
-        if np.isfinite(last_v):
-            self._position_marker.setData([t_arr[-1]], [last_v])
+        # Update compact whole-capture overview preview (<= 1,500 peak-preserving points)
+        if self._show_minimap:
+            ov_t, ov_i, _ = _downsample_peak_envelope(wf_t, i_display, max_points=1500)
+            self._overview_curve.setData(ov_t, ov_i, connect="finite")
+            self.overview_plot.setXRange(t_min, max(t_min + 0.01, t_max), padding=0.0)
+            self.overview_plot.enableAutoRange(axis=pg.ViewBox.YAxis, enable=True)
+
+        if self._follow_live:
+            if self._time_window_s is not None:
+                lo = max(t_min, t_max - self._time_window_s)
+                hi = max(lo + 0.01, t_max)
+                self._syncing_overview = True
+                try:
+                    self.current_plot.setXRange(lo, hi, padding=0.01)
+                finally:
+                    self._syncing_overview = False
+                self._sync_overview_to_full_range(lo, hi)
+                self._auto_scale_visible_y(lo, hi)
+            else:
+                self._syncing_overview = True
+                try:
+                    self.current_plot.setXRange(t_min, max(t_min + 0.01, t_max), padding=0.01)
+                finally:
+                    self._syncing_overview = False
+                self._sync_overview_to_full_range(t_min, max(t_min + 0.01, t_max))
+                self._auto_scale_visible_y(t_min, max(t_min + 0.01, t_max))
+        else:
+            self._auto_scale_visible_y()
+
+        if cv_arr.size and np.isfinite(cv_arr[-1]):
+            self._position_marker.setData([ct_arr[-1]], [cv_arr[-1]])
 
         # Render active digital channels D0–D7 stacked cleanly (sorted to match Y-axis ticks)
         active_sorted = sorted(self._active_digital_channels)
         active_pos = {ch: float(idx) for idx, ch in enumerate(active_sorted)}
         for ch in range(8):
             curve = self._logic_curves[ch]
-            if ch in active_pos and d_arr.size == t_arr.size:
-                bit = ((d_arr >> ch) & 1).astype(np.float64) * 0.72 + active_pos[ch]
-                curve.setData(t_arr, bit, stepMode=False)
+            if ch in active_pos and wf_d.size == wf_t.size:
+                bit = ((wf_d >> ch) & 1).astype(np.float64) * 0.72 + active_pos[ch]
+                curve.setData(wf_t, bit, stepMode=False)
             else:
                 curve.setData([], [])
         if active_sorted:
             self.logic_plot.setYRange(-0.12, len(active_sorted) + 0.02, padding=0.0)
 
-        # Update WINDOW stats
-        avg_s, max_s, dt_s, q_s, e_s = self._compute_stats_slice(t_arr, i_ua, v_arr)
+        # Update WINDOW (overall complete capture) stats from exact batch means
+        avg_s, max_s, dt_s, q_s, e_s, _ = self._compute_stats_slice(st_t, st_im, st_v, st_ix)
         self._win_avg_lbl.setText(avg_s)
         self._win_max_lbl.setText(max_s)
         self._win_time_lbl.setText(dt_s)
@@ -670,12 +1414,23 @@ class TelemetryPlotsWidget(QWidget):
     ) -> None:
         """Populate plots directly from a saved session DataFrame."""
         self.clear_live_data()
-        for t, v, i, s, c in zip(t_arr, v_arr, i_arr_ua, s_arr, c_arr_mah):
-            self._t_vals.append(float(t))
-            self._v_vals.append(float(v))
-            self._i_vals_ua.append(float(i))
-            self._soc_vals.append(float(s))
-            self._cap_vals_mah.append(float(c))
+        t_f = np.asarray(t_arr, dtype=np.float64)
+        v_f = np.asarray(v_arr, dtype=np.float64)
+        i_f = np.asarray(i_arr_ua, dtype=np.float64)
+        s_f = np.asarray(s_arr, dtype=np.float64)
+        c_f = np.asarray(c_arr_mah, dtype=np.float64)
+        if t_f.size == 0:
+            return
+        self._append_waveform_chunk(t_f, i_f, np.zeros(t_f.size, dtype=np.uint8))
+        for tf, vf, imf, sf, cf in zip(t_f, v_f, i_f, s_f, c_f):
+            tf_v, vf_v, imf_v, sf_v, cf_v = float(tf), float(vf), float(imf), float(sf), float(cf)
+            self._t_vals.append(tf_v)
+            self._v_vals.append(vf_v)
+            self._i_vals_ua.append(imf_v)
+            self._soc_vals.append(sf_v)
+            self._cap_vals_mah.append(cf_v)
             self._dig_vals.append(0)
+            self._append_stats_point(tf_v, imf_v, imf_v, vf_v)
+            self._append_curve_point(tf_v, vf_v, sf_v, cf_v)
         self.refresh()
         self.reset_view()

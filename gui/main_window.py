@@ -108,6 +108,10 @@ class MainWindow(QMainWindow):
         self._last_applied_sim_mv: Optional[int] = None
         self._last_voltage_update_mono: float = 0.0
         self._live_capture_t0_mono: Optional[float] = None
+        self._live_sample_origin_idx: Optional[int] = None
+        self._sim_sample_origin_idx: Optional[int] = None
+        self._sim_t_offset_s: float = 0.0
+        self._dut_enable_delay_ms: int = 1000
         self._live_capture_enabled: bool = True
         self._syncing_voltage_inputs = False
         self._include_generic_profiles = True
@@ -147,6 +151,11 @@ class MainWindow(QMainWindow):
         self._plot_timer.setInterval(100)
         self._plot_timer.timeout.connect(self._on_plot_refresh_tick)
         self._plot_timer.start()
+
+        # Pre-trigger timer: lets PPK2 capture settle before energizing DUT on simulation Start
+        self._dut_enable_timer = QTimer(self)
+        self._dut_enable_timer.setSingleShot(True)
+        self._dut_enable_timer.timeout.connect(self._on_auto_enable_dut_power)
 
     def _create_controller(self, use_mock: bool) -> PowerSupplyController:
         if use_mock:
@@ -966,6 +975,7 @@ class MainWindow(QMainWindow):
         self._update_backend_badge(is_mock)
         if connected:
             self._live_capture_t0_mono = None
+            self._live_sample_origin_idx = None
             self.hw_conn_badge.set_badge("CONNECTED", self._palette.success, "#052e16")
             self.hw_conn_lbl.setText("Connected")
             self._push_engine_config_if_idle()
@@ -1252,6 +1262,10 @@ class MainWindow(QMainWindow):
 
         self.plots.clear_live_data()
         self._live_capture_t0_mono = None
+        self._live_sample_origin_idx = None
+        self._sim_sample_origin_idx = None
+        self._sim_t_offset_s = 0.0
+        self._dut_enable_timer.stop()
         self._update_reference_plot()
         self._last_applied_sim_mv = initial_mv
         self._last_voltage_update_mono = time.monotonic()
@@ -1281,20 +1295,32 @@ class MainWindow(QMainWindow):
         self._append_cmd_log("SYS", f"Simulation STARTED ({cfg.mode.value}) — initial {initial_mv / 1000.0:.3f} V")
 
         self._worker.request_set_voltage(initial_mv)
-        if not self._last_hw_status.dut_power_on:
+        if self._hw_mode == "SOURCE_METER" and not self._last_hw_status.dut_power_on:
+            delay_s = self._dut_enable_delay_ms / 1000.0
+            self._dut_enable_timer.start(self._dut_enable_delay_ms)
             self._append_cmd_log(
                 "SYS",
-                "NOTE: DUT power is OFF — click 'Enable DUT Power' to energize your DUT.",
+                f"Capture started — enabling DUT power in {delay_s:.1f} s to capture full startup sequence.",
             )
             self.statusBar().showMessage(
-                f"Simulation RUNNING — setpoint {initial_mv} mV applied. "
-                "NOTE: DUT power is OFF — click 'Enable DUT Power' to supply power."
+                f"Simulation RUNNING — setpoint {initial_mv} mV applied; DUT power will turn ON in {delay_s:.1f} s."
             )
         else:
             self.statusBar().showMessage(
                 f"Simulation RUNNING — initial voltage {initial_mv} mV applied (DUT power ON)."
             )
         self._update_controls_for_state()
+
+    def _on_auto_enable_dut_power(self) -> None:
+        if (
+            self._engine.state == SimulationState.RUNNING
+            and self._last_hw_status.connected
+            and self._hw_mode == "SOURCE_METER"
+            and not self._last_hw_status.dut_power_on
+        ):
+            self._worker.request_set_dut_power(True)
+            self._append_cmd_log("SYS", "Pre-trigger complete — auto-enabling DUT power ON.")
+            self.statusBar().showMessage("Simulation RUNNING — DUT power ON.")
 
     def _on_pause_clicked(self) -> None:
         try:
@@ -1313,6 +1339,8 @@ class MainWindow(QMainWindow):
         except RuntimeError as exc:
             QMessageBox.warning(self, "Resume Error", str(exc))
             return
+        self._sim_t_offset_s = self._engine.snapshot().elapsed_active_s
+        self._sim_sample_origin_idx = None
         self._logger.log_event("Simulation resumed")
         self._append_cmd_log("SYS", "Simulation RESUMED")
         self.statusBar().showMessage("Simulation RESUMED.")
@@ -1322,6 +1350,7 @@ class MainWindow(QMainWindow):
         self._finalize_stop("Stopped by user")
 
     def _finalize_stop(self, reason: str) -> None:
+        self._dut_enable_timer.stop()
         self._engine.stop(reason)
         if self._settings.disable_dut_on_stop and self._last_hw_status.connected:
             self._worker.request_set_dut_power(False)
@@ -1345,6 +1374,10 @@ class MainWindow(QMainWindow):
         self._engine.reset_for_new_session()
         self.plots.clear_live_data()
         self._live_capture_t0_mono = None
+        self._live_sample_origin_idx = None
+        self._sim_sample_origin_idx = None
+        self._sim_t_offset_s = 0.0
+        self._dut_enable_timer.stop()
         self._last_applied_sim_mv = None
         self._update_reference_plot()
         self._append_cmd_log("SYS", "Session reset to READY — update settings and click Start")
@@ -1353,6 +1386,7 @@ class MainWindow(QMainWindow):
 
     def _on_emergency_off(self) -> None:
         """Immediately request DUT power-off regardless of active mode."""
+        self._dut_enable_timer.stop()
         self._worker.request_emergency_power_off()
         if self._engine.state_machine.is_active:
             self._engine.stop("EMERGENCY POWER OFF")
@@ -1394,27 +1428,44 @@ class MainWindow(QMainWindow):
         snap = self._engine.snapshot()
         state = self._engine.state
 
-        # Collapse any active digital channel bits in this batch into one representative 8-bit mask
-        dig_mask = 0
-        if batch.digital_samples:
-            for b in batch.digital_samples:
-                dig_mask |= b
         if batch.sample_rate_hz > 0:
             self.plots.set_sample_rate(batch.sample_rate_hz)
 
-        # Preserve fast BLE TX spikes by plotting batch peak when bursty (never averaging away spikes)
-        plot_current_ua = batch.max_current_ua if (batch.max_current_ua > batch.mean_current_ua * 2.0 and batch.max_current_ua > 200.0) else batch.mean_current_ua
+        batch_dt_s = (
+            batch.sample_count / batch.sample_rate_hz
+            if batch.sample_rate_hz > 0 and batch.sample_count > 0
+            else 0.02
+        )
+
+        samples_payload = batch.samples_ua_np if batch.samples_ua_np is not None else batch.samples_ua
+        digital_payload = batch.digital_samples_np if batch.digital_samples_np is not None else batch.digital_samples
 
         if state == SimulationState.RUNNING:
             v_v = (snap.target_voltage_mv / 1000.0) if snap.target_voltage_mv is not None else None
             if self._live_capture_enabled:
-                self.plots.append_point(
-                    elapsed_s=snap.elapsed_active_s if snap.mode == SimulationMode.TIME_BASED else snap.wall_elapsed_s,
+                t_start_override: Optional[float] = None
+                if batch.sample_start_index is not None and batch.sample_rate_hz > 0:
+                    if self._sim_sample_origin_idx is None:
+                        self._sim_sample_origin_idx = batch.sample_start_index
+                    t_start_override = self._sim_t_offset_s + max(
+                        0.0, (batch.sample_start_index - self._sim_sample_origin_idx) / batch.sample_rate_hz
+                    )
+                    elapsed_plot_end = t_start_override + batch_dt_s
+                else:
+                    elapsed_plot_end = (
+                        snap.elapsed_active_s if snap.mode == SimulationMode.TIME_BASED else snap.wall_elapsed_s
+                    )
+                self.plots.append_batch(
+                    elapsed_end_s=elapsed_plot_end,
                     voltage_v=v_v,
-                    current_ua=plot_current_ua,
+                    samples_ua=samples_payload,
+                    mean_current_ua=batch.mean_current_ua,
+                    max_current_ua=batch.max_current_ua,
                     soc_percent=snap.soc_percent,
                     consumed_mah=snap.consumed_capacity_mah,
-                    digital_mask=dig_mask,
+                    digital_samples=digital_payload,
+                    batch_dt_s=batch_dt_s,
+                    t_start_override=t_start_override,
                 )
             self._logger.log_row(
                 elapsed_simulation_s=snap.elapsed_active_s,
@@ -1447,21 +1498,34 @@ class MainWindow(QMainWindow):
             return
         else:
             if self._live_capture_enabled and self._last_hw_status.connected:
-                if self._live_capture_t0_mono is None:
-                    self._live_capture_t0_mono = batch.timestamp_monotonic
-                elapsed_live = max(0.0, batch.timestamp_monotonic - self._live_capture_t0_mono)
+                t_start_override: Optional[float] = None
+                if batch.sample_start_index is not None and batch.sample_rate_hz > 0:
+                    if self._live_sample_origin_idx is None:
+                        self._live_sample_origin_idx = batch.sample_start_index
+                    t_start_override = max(
+                        0.0, (batch.sample_start_index - self._live_sample_origin_idx) / batch.sample_rate_hz
+                    )
+                    elapsed_live = t_start_override + batch_dt_s
+                else:
+                    if self._live_capture_t0_mono is None:
+                        self._live_capture_t0_mono = batch.timestamp_monotonic
+                    elapsed_live = max(0.0, batch.timestamp_monotonic - self._live_capture_t0_mono)
                 v_v = (
                     batch.voltage_setpoint_mv / 1000.0
                     if batch.voltage_setpoint_mv is not None
                     else None
                 )
-                self.plots.append_point(
-                    elapsed_s=elapsed_live,
+                self.plots.append_batch(
+                    elapsed_end_s=elapsed_live,
                     voltage_v=v_v,
-                    current_ua=plot_current_ua,
+                    samples_ua=samples_payload,
+                    mean_current_ua=batch.mean_current_ua,
+                    max_current_ua=batch.max_current_ua,
                     soc_percent=snap.soc_percent,
                     consumed_mah=snap.consumed_capacity_mah,
-                    digital_mask=dig_mask,
+                    digital_samples=digital_payload,
+                    batch_dt_s=batch_dt_s,
+                    t_start_override=t_start_override,
                 )
             sim_tag = " (SIMULATED)" if batch.is_simulated else ""
             self.kpi_current.set_value(

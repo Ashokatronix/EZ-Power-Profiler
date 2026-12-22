@@ -137,13 +137,16 @@ def test_flow_c_time_based_pause_resume_stop_preserves_graph(sim_window: MainWin
     assert "When to use:" in tip
     dlg.close()
 
-    # Start Time-Based simulation (1 minute) with DUT power OFF note logged
+    # Start Time-Based simulation (1 minute): captures pre-trigger baseline, then auto-enables DUT power
     sim_window.duration_preset_combo.setCurrentIndex(0)  # 1 minute
     assert sim_window.custom_duration_spin.value() == 60.0
     sim_window.start_btn.click()
-    pump(0.35)
+    pump(0.25)
     assert sim_window._engine.state == SimulationState.RUNNING
-    assert "DUT power is OFF" in sim_window.cmd_log_edit.toPlainText()
+    assert sim_window._last_hw_status.dut_power_on is False
+    pump(1.0)
+    assert sim_window._last_hw_status.dut_power_on is True
+    assert "auto-enabling DUT power ON" in sim_window.cmd_log_edit.toPlainText()
 
     # Pause -> active elapsed frozen AND no duplicate graph points stacked
     sim_window.pause_btn.click()

@@ -47,6 +47,7 @@ class MockPPK2Controller(PowerSupplyController):
         self._last_error = ""
         self._last_read_mono = 0.0
         self._start_mono = time.monotonic()
+        self._total_samples = 0
 
         # Fault-injection hooks for automated testing and UI verification
         self._fail_next_voltage = False
@@ -185,6 +186,7 @@ class MockPPK2Controller(PowerSupplyController):
         if self._mode != "SOURCE_METER":
             self.use_source_meter()
         self._measuring = True
+        self._total_samples = 0
         self._last_read_mono = time.monotonic()
 
     def stop_measuring(self) -> None:
@@ -252,6 +254,8 @@ class MockPPK2Controller(PowerSupplyController):
             samples_tuple = tuple(env.tolist())
             dig_tuple = tuple(int(x) for x in d_env.tolist())
 
+        start_idx = self._total_samples
+        self._total_samples += sample_count
         return MeasurementBatch(
             timestamp_monotonic=now,
             wall_time_iso=datetime.now(timezone.utc).isoformat(),
@@ -264,8 +268,11 @@ class MockPPK2Controller(PowerSupplyController):
             dut_power_on=self._dut_power_on or self._mode == "AMPERE_MODE",
             is_simulated=True,
             digital_samples=dig_tuple,
-            sample_rate_hz=actual_rate_hz,
-            raw_meta={"source": f"MockPPK2Controller ({actual_rate_hz / 1000.0:.1f} kS/s SIMULATED)"},
+            sample_rate_hz=float(self._target_sample_rate_hz),
+            samples_ua_np=arr,
+            digital_samples_np=dig,
+            sample_start_index=start_idx,
+            raw_meta={"source": f"MockPPK2Controller ({self._target_sample_rate_hz / 1000.0:.1f} kS/s SIMULATED)"},
         )
 
     def get_status(self) -> HardwareStatus:

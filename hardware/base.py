@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 from config.settings import PPK2_MAX_VOLTAGE_MV, PPK2_MIN_VOLTAGE_MV
 
@@ -97,6 +97,9 @@ class MeasurementBatch:
     is_simulated: bool = False
     digital_samples: tuple[int, ...] = ()
     sample_rate_hz: float = 0.0
+    samples_ua_np: Any = None                  # Optional np.ndarray[float64] (fast zero-copy path)
+    digital_samples_np: Any = None             # Optional np.ndarray[uint8] (fast zero-copy path)
+    sample_start_index: Optional[int] = None   # Exact hardware crystal sample counter
     raw_meta: dict[str, str] = field(default_factory=dict)
 
 

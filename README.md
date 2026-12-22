@@ -3,7 +3,7 @@
 Open-source, cross-platform (Windows & Linux) **PySide6** desktop application that uses the **Nordic Semiconductor Power Profiler Kit II (PPK2)** via [`IRNAS/ppk2-api-python`](https://github.com/IRNAS/ppk2-api-python) to simulate coin-cell battery discharge profiles for testing low-power embedded/BLE IoT devices.
 
 > **Important Hardware & Data Notice**
-> - **DUT power is NEVER enabled automatically** on startup or connect.
+> - **DUT power is NEVER enabled automatically** on startup or connect. Clicking **Start** on a simulation enables DUT power in Source Meter mode after applying the validated initial voltage setpoint, and **Stop / Completed / Emergency Off / Disconnect** disable it.
 > - Commanded PPK2 **voltage setpoint** is not automatically equal to actual DUT terminal voltage (lead resistance, decoupling, and PPK2 load regulation apply).
 > - **No manufacturer-specific discharge curves are fabricated.** Catalog entries include verified datasheet metadata (nominal voltage, rated capacity, cutoff voltage, test load, datasheet URL). Entries without imported curves display `"Verified discharge profile unavailable."` Generic illustrative profiles are provided solely for testing and are explicitly labeled `[ILLUSTRATIVE]`.
 
@@ -53,6 +53,7 @@ CoinCell Profiler/
 
 ```powershell
 python -m venv .venv
+Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 pip install -r requirements.txt
@@ -113,3 +114,36 @@ See [docs/USER_MANUAL.md](docs/USER_MANUAL.md) for the complete user manual and 
 2. Time-compressed discharge curve (**implemented** — Time-Based mode).
 3. Current-aware capacity model (**implemented** — Capacity-Based mode).
 4. Realistic electrochemical battery emulator (`V_terminal = V_OCV(SOC) - I_load * R_internal(SOC, T)`, pulse recovery, temperature/aging effects) — **architected via `BatteryModelHook`**, intentionally disabled until PPK2 command latency and closed-loop stability are experimentally validated.
+
+---
+
+## Found an Issue?
+
+If you run into any bug, crash, PPK2 capture anomaly, or UI glitch, please report it on GitHub so we can fix it:
+- [Open a Bug Report](https://github.com/Ashokatronix/EZ-Power-Profiler/issues/new?template=bug_report.md)
+- [Request a Feature](https://github.com/Ashokatronix/EZ-Power-Profiler/issues/new?template=feature_request.md)
+
+Please include your OS, Python version, whether you used `--mock` or physical PPK2 hardware, steps to reproduce, and screenshots/logs from `data/logs/`.
+
+---
+
+## Contributing
+
+Contributions from the community are very welcome — bug fixes, UI improvements, documentation, and real battery discharge profiles!
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup instructions, testing guidelines, and how to submit a pull request.
+
+---
+
+## Support the Project
+
+If **EZ Power Profiler** saved you time on the bench, consider supporting ongoing development:
+
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support%20Development-yellow?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/YOUR_BMC_USERNAME)
+
+*(Maintainer note: replace `YOUR_BMC_USERNAME` here and in `.github/FUNDING.yml` with your actual Buy Me a Coffee username before publishing the release.)*
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE). See [CHANGELOG.md](CHANGELOG.md) for release notes.
