@@ -1,0 +1,50 @@
+# Detailed Traceable Test Cases
+
+Linked 1:1 to [REQUIREMENTS.md](REQUIREMENTS.md).  
+Execution Modes: **AUTO-VSIM** = Automated Virtual Simulation (`pytest`) | **MANUAL-HW** = Physical Nordic PPK2 bench check ([HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md)).
+
+| Test ID | Req ID | Title | Preconditions | Steps | Expected Result | Mode | Status |
+|---|---|---|---|---|---|---|---|
+| `TC-HW-001` | `REQ-HW-001` | Port discovery & mock detection | App launched | Click `Scan` in Mock and Real modes | Mock returns `MOCK://PPK2-SIM [PPK2]`; Real returns OS serial ports with PPK2 tagged first | AUTO-VSIM / MANUAL-HW | PASS |
+| `TC-HW-002` | `REQ-HW-002` | Non-blocking worker connect/disconnect | App launched | Click `Connect`, verify UI stays responsive, click `Disconnect` | Badge transitions `DISCONNECTED` → `CONNECTING…` → `CONNECTED` → `DISCONNECTED` | AUTO-VSIM | PASS |
+| `TC-HW-003` | `REQ-HW-003` | Exclusive serial lock / serialized worker commands | Worker running | Queue multiple commands simultaneously | Commands execute sequentially under `_io_lock`; POSIX sets `exclusive=True` | AUTO-VSIM | PASS |
+| `TC-HW-004` | `REQ-HW-004` | Source Meter voltage range 800–5000 mV | Connected | Validate 800, 3000, 5000 mV | All accepted cleanly and reflected in `current_vdd` / setpoint | AUTO-VSIM / MANUAL-HW | PASS |
+| `TC-HW-005` | `REQ-HW-006` | Unexpected USB disconnect handling | Active simulation | Inject disconnect via `inject_disconnect()` | Simulation stops safely, DUT power OFF, state moves to `DISCONNECTED`/`ERROR`, event logged | AUTO-VSIM / MANUAL-HW | PASS |
+| `TC-SAFE-001` | `REQ-SAFE-001` | DUT power strictly OFF on launch & connect | Cold launch | Launch app → click `Connect` | `DUT POWER: OFF`, `dut_power_on == False` before and after connect | AUTO-VSIM / MANUAL-HW | PASS |
+| `TC-SAFE-002` | `REQ-SAFE-002` | Reject DUT power ON before voltage set | Connected, no voltage | Call `set_dut_power(True)` | Raises `HardwareError`; DUT power remains OFF | AUTO-VSIM | PASS |
+| `TC-SAFE-003` | `REQ-SAFE-003` | Reject out-of-range voltages (no silent clamp) | DUT limits 1800–3600 mV | Test 799, 5001, 1799, 3601, 4200 mV | Raises `VoltageValidationError`; rejected in GUI without modifying setpoint | AUTO-VSIM / MANUAL-HW | PASS |
+| `TC-SAFE-004` | `REQ-SAFE-004` | Emergency Power Off priority shutdown | Active `RUNNING` simulation | Click `EMERGENCY POWER OFF` | Pending voltage commands drained; `STOP_MEASURING + DUT OFF` sent immediately; state `STOPPED` | AUTO-VSIM / MANUAL-HW | PASS |
+| `TC-SAFE-005` | `REQ-SAFE-005` | Reject non-int / bool voltages | Limits constructed | Validate `True`, `3000.5` | Raises `VoltageValidationError` | AUTO-VSIM | PASS |
+| `TC-SAFE-006` | `REQ-SAFE-007` | Safe shutdown on app close | Connected, DUT ON | Close window (`closeEvent`) | Worker shuts down, `emergency_power_off()` + `disconnect()` executed | AUTO-VSIM / MANUAL-HW | PASS |
+| `TC-PROF-001` | `REQ-PROF-001` | 10-manufacturer catalog completeness | Database initialized | Inspect `get_manufacturers()` | All 10 required manufacturers present | AUTO-VSIM | PASS |
+| `TC-PROF-002` | `REQ-PROF-002` | No fabricated manufacturer curves | Database initialized | Check every manufacturer entry | `has_verified_profile == False`, `verification_status == UNAVAILABLE` | AUTO-VSIM | PASS |
+| `TC-PROF-003` | `REQ-PROF-003` | Generic curves explicitly marked illustrative | Bundled profiles loaded | Inspect bundled profiles | All 4 carry `is_generic == True` and `[ILLUSTRATIVE]` label | AUTO-VSIM | PASS |
+| `TC-PROF-004` | `REQ-PROF-004` | JSON & CSV import/export roundtrip | Valid profile | Export to `.json` & `.csv`, re-import | Raw points, units, metadata preserved identically | AUTO-VSIM | PASS |
+| `TC-PROF-005` | `REQ-PROF-005` | Reject malformed / missing / non-monotonic files | Bad temp files | Load invalid JSON, blank cell CSV, non-monotonic CSV, <2 points, out-of-range SOC | All raise `ProfileValidationError` | AUTO-VSIM | PASS |
+| `TC-PROF-006` | `REQ-PROF-006` | NumPy interpolation & no silent extrapolation | SOC curve (100→50→0%) | Query 75%, 25%, then 105% / -0.1 progress | Interior values interpolated linearly; out-of-bounds raises `ProfileExtrapolationError` unless opted in | AUTO-VSIM | PASS |
+| `TC-PROF-007` | `REQ-PROF-007` | Battery popup toggle & hover tooltips | `BatterySelectDialog` open | Uncheck & recheck generic box; inspect tooltip | Uncheck→0 curves; recheck→4 curves & plot drawn; tooltip contains `"When to use:"` | AUTO-VSIM | PASS |
+| `TC-SIM-001` | `REQ-SIM-001` | Time-Based discharge & 1 min preset | Connected + profile | Select `1 minute` (`60 s`), run with fake clock | Compresses curve non-linearly from start voltage to cutoff voltage | AUTO-VSIM | PASS |
+| `TC-SIM-002` | `REQ-SIM-002` | Capacity-Based trapezoidal integration | `C_eff = 10 mAh` | Draw 10 mA for 0.5 h, then 0.5 h | Halfway: 5.0 mAh / 50% / 2800 mV; End: 10.0 mAh / `COMPLETED` at 2000 mV | AUTO-VSIM | PASS |
+| `TC-SIM-003` | `REQ-SIM-003` | Manual mode controls & mV/V/slider sync | Connected, Manual mode | Set `3000 mV`, click `Apply Voltage`, enable DUT | `manual_v_spin == 3.0`, `voltage_slider == 3000`, setpoint logged as `3.000 V (3000 mV)` | AUTO-VSIM | PASS |
+| `TC-SIM-004` | `REQ-SIM-004` | Explicit state machine transitions | Fresh FSM | Exercise valid & invalid transitions | Valid path succeeds; illegal jumps raise `InvalidStateTransitionError` | AUTO-VSIM | PASS |
+| `TC-SIM-005` | `REQ-SIM-005` | Pause excludes paused time & avoids X-stacking | Active `RUNNING` sim | Pause 500 s (fake clock) / 0.35 s (GUI) | Elapsed time frozen, voltage held, graph point count unchanged, CSV logs continue | AUTO-VSIM | PASS |
+| `TC-SIM-006` | `REQ-SIM-006` | Resume continues monotonically | `PAUSED` sim | Click `Resume` and advance | Resumes from saved state; graph timestamps stay strictly non-decreasing | AUTO-VSIM | PASS |
+| `TC-SIM-007` | `REQ-SIM-007` | Post-Stop graph/KPI freeze & New Session | `RUNNING` sim | Stop, pump 0.5 s idle data, then click `New Session` | Graph & avg current stay frozen after Stop; `New Session` resets to `READY` (`Start`) | AUTO-VSIM | PASS |
+| `TC-SIM-008` | `REQ-SIM-008` | Guardrails during active simulation | `RUNNING` sim | Try changing profile or manual voltage | Both blocked with `RuntimeError` / disabled UI controls | AUTO-VSIM | PASS |
+| `TC-UI-001` | `REQ-UI-001` | Single window, Dark/Light themes, Mode width | App launched | Count visible top-levels; toggle theme; check Mode width | 1 visible window; themes swap cleanly; `mode_combo` spans full width without clipping | AUTO-VSIM | PASS |
+| `TC-UI-002` | `REQ-UI-002` | Reset / Fit Graphs action | Graphs populated | Zoom/pan or populate, click `Reset / Fit Graphs` | All 4 plots auto-range cleanly without errors | AUTO-VSIM | PASS |
+| `TC-UI-003` | `REQ-UI-003` | Auto `µA`/`mA` & `µAh`/`mAh` scaling | Live plot widget | Feed 200 µA / 0.01 mAh, then 1800 µA / 1.25 mAh | Switches `uA`→`mA` at 1 mA and `uAh`→`mAh` at 1 mAh | AUTO-VSIM | PASS |
+| `TC-UI-004` | `REQ-UI-004` | Live Capture ON/OFF/ON in Manual mode | Connected, `READY` | Capture ON → OFF → ON | Appends points when ON, freezes when OFF, resumes when ON | AUTO-VSIM | PASS |
+| `TC-UI-005` | `REQ-UI-005` | PPK2 Command Log TX/RX/ERR entries | Connected | Run scan, connect, set voltage, DUT ON, emergency off | All formatted commands appear with timestamps in Command Log | AUTO-VSIM | PASS |
+| `TC-LOG-001` | `REQ-LOG-001` | Unique session ID, CSV schema & throttling | SessionLogger | Write 3 rows (one within interval) | Unique `sim_*` ID, all 16 `LOG_COLUMNS` present, throttled row skipped | AUTO-VSIM | PASS |
+| `TC-LOG-002` | `REQ-LOG-002` | CSV & JSON bundle export | Recorded session | Export both formats | Valid CSV + JSON with full `metadata` + `measurements` | AUTO-VSIM | PASS |
+| `TC-LOG-003` | `REQ-LOG-003` | Saved Sessions viewer reload | 2 recorded sessions | Query `SessionStore.list_sessions()` | Both sessions listed newest-first and load cleanly into Pandas DataFrames | AUTO-VSIM | PASS |
+| `TC-SIMTEST-001` | `REQ-SIMTEST-001` | Mock BLE load & voltage command fault injection | `MockPPK2Controller` | Call `inject_voltage_error()` then `set_source_voltage(3000)` | Raises `HardwareError` cleanly once, then recovers | AUTO-VSIM | PASS |
+| `TC-SIMTEST-002` | `REQ-SIMTEST-002` | Synthetic data clearly labeled | Mock mode session | Check badge, `MeasurementBatch.is_simulated`, `session.json` | Marked `SIMULATED` / `is_mock_hardware: true` everywhere | AUTO-VSIM | PASS |
+| `TC-GAP-001` | `REQ-HW-005` | Ampere Meter mode | Mock / Physical PPK2 + ext PSU | Switch to Ampere Meter mode | Inline current measured without regulating VOUT (`dut_power_on=False`) | AUTO-VSIM / MANUAL-HW | PASS (Mock) |
+| `TC-GAP-002` | `REQ-HW-007` | Digital logic channels D0–D7 | Mock / Physical PPK2 | Decode `digital_samples` & toggle D0–D7 pills | Synchronized logic traces overlaid beneath current chart | AUTO-VSIM / MANUAL-HW | PASS (Mock) |
+| `TC-GAP-003` | `REQ-UI-006` | Drag-selection region statistics | Recorded waveform | Click `Select`, drag region, click `Zoom` / `Clear` | Computes `WINDOW` and `SELECTION` avg, max, time, charge, energy | AUTO-VSIM | PASS |
+| `TC-GAP-004` | `REQ-SIM-009` | Dynamic `R_int` voltage sag model | `InternalResistanceModel` | 10 mA load at 100% vs 0% SOC & 0°C vs 23°C | Sags 0.20 V @ 100% and 0.60 V @ 0%; higher `R_int` at 0°C | AUTO-VSIM | PASS (Model) |
+| `TC-GAP-005` | `REQ-SAFE-008` | `Alt + P` DUT power toggle shortcut | App focused | Verify `QShortcut("Alt+P")` binding | Wired safely to `_on_toggle_dut_power` | AUTO-VSIM | PASS |
+| `TC-GAP-006` | `REQ-LOG-004` | Crash/unclosed session recovery | Unclosed CSV+JSON | Flush CSV without `close()`, run `recover_unclosed_session()` | Session marked `RECOVERED` with recovered sample count & peak current | AUTO-VSIM | PASS |
+| `TC-GAP-007` | `REQ-SIM-010` | Battery life estimator | `220 mAh`, `20 µA`, `1%/yr` | Call `estimate_battery_life()` | Projects ~1.1 years accounting for self-discharge | AUTO-VSIM | PASS |

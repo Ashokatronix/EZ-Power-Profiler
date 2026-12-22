@@ -1,0 +1,31 @@
+# profile_id: generic_cr2032_illustrative_capacity
+# name: Generic CR2032 Illustrative (Capacity)
+# manufacturer: Generic (Illustrative)
+# battery_model: CR2032
+# chemistry: Li/MnO2
+# axis_type: capacity_vs_voltage
+# x_unit: mAh
+# y_unit: V
+# nominal_voltage_v: 3.0
+# rated_capacity_mah: 220.0
+# cutoff_voltage_v: 2.0
+# temperature_c: 23.0
+# load_description: Illustrative capacity curve (NOT manufacturer data)
+# source: Generic Illustrative Curve (NOT manufacturer-certified)
+# revision: 1.0-illustrative
+# verification_status: illustrative_generic
+# is_generic: true
+# test_conditions: Illustrative discharged-capacity curve in mAh. NOT manufacturer-certified data.
+# notes: Demonstrates CSV metadata header + discharged capacity vs voltage format.
+capacity_mah,voltage_v
+0.0,3.09
+10.0,2.99
+25.0,2.95
+55.0,2.92
+100.0,2.88
+145.0,2.84
+175.0,2.78
+195.0,2.66
+208.0,2.45
+215.0,2.22
+220.0,2.00

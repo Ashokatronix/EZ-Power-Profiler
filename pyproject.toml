@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "coin-cell-battery-simulator"
+version = "1.0.0"
+description = "Open-source PySide6 desktop simulator for coin-cell battery discharge testing using Nordic PPK2."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "ppk2-api>=0.9.2",
+    "PySide6>=6.7.0",
+    "pyqtgraph>=0.13.7",
+    "numpy>=1.26.0",
+    "pandas>=2.2.0",
+    "pyserial>=3.5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pyinstaller>=6.0.0",
+]
+
+[project.gui-scripts]
+coincell-simulator = "main:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-v"

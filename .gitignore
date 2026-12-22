@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# EZ Power Profiler runtime data (local logs, settings, sessions, user profiles)
+data/
+
+# Keep the intentional PyInstaller build spec tracked
+!CoinCellSimulator.spec
