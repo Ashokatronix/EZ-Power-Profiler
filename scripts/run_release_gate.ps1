@@ -15,7 +15,7 @@ if (-not (Test-Path $python)) {
 }
 
 Write-Host "`n=== [1/4] Bytecode & Syntax Check (Intake) ===" -ForegroundColor Cyan
-& $python -m compileall -q main.py app_logging battery config gui hardware simulation storage tests
+& $python -m compileall -q main.py cli.py mcp_server.py app_logging automation battery config gui hardware simulation storage tests
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "compileall: PASS" -ForegroundColor Green
 
