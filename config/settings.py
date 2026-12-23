@@ -58,7 +58,7 @@ class AppSettings:
     update_interval_ms: int = DEFAULT_UPDATE_INTERVAL_MS
     logging_interval_ms: int = DEFAULT_LOGGING_INTERVAL_MS
     manual_step_mv: int = DEFAULT_STEP_MV
-    default_manual_voltage_mv: int = 3000
+    default_manual_voltage_mv: int = 3300
     last_serial_port: str = ""
     allow_extrapolation: bool = False
     use_mock_mode: bool = False

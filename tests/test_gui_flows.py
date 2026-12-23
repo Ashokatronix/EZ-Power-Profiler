@@ -81,30 +81,54 @@ def test_flow_a_cold_launch_safety_and_single_window(qt_app, sim_window: MainWin
 def test_flow_b_connect_manual_control_and_live_capture(sim_window: MainWindow):
     pump = sim_window._pump
     sim_window.connect_btn.click()
-    pump(0.3)
+    deadline = time.monotonic() + 2.0
+    while sim_window._engine.state != SimulationState.READY and time.monotonic() < deadline:
+        pump(0.05)
+    assert sim_window._engine.state == SimulationState.READY
 
     assert sim_window.hw_conn_badge.text() == "CONNECTED"
     assert sim_window._engine.state == SimulationState.READY
     assert sim_window._last_hw_status.dut_power_on is False
 
-    # Switch to Manual mode, apply voltage, enable DUT power
+    # Switch to Manual mode: voltage auto-applies (no Apply button), toggle switch enables DUT power
     idx = sim_window.mode_combo.findData(SimulationMode.MANUAL)
     sim_window.mode_combo.setCurrentIndex(idx)
-    sim_window.manual_mv_spin.setValue(3000)
-    sim_window.apply_voltage_btn.click()
-    pump(0.25)
-    assert sim_window._last_hw_status.voltage_setpoint_mv == 3000
+    sim_window.manual_mv_spin.setValue(3100)
+    pump(0.35)
+    assert sim_window._last_hw_status.voltage_setpoint_mv == 3100
 
-    sim_window.dut_power_btn.click()
+    sim_window.dut_power_switch.click()
     pump(0.35)
     assert sim_window._last_hw_status.dut_power_on is True
-    assert "SET_SOURCE_VOLTAGE 3.000 V (3000 mV)" in sim_window.cmd_log_edit.toPlainText()
+    assert "SET_SOURCE_VOLTAGE 3.100 V (3100 mV)" in sim_window.cmd_log_edit.toPlainText()
     assert "TOGGLE_DUT_POWER ON" in sim_window.cmd_log_edit.toPlainText()
 
-    # Live Capture ON streams in Manual mode; OFF freezes; ON resumes
-    assert sim_window.live_capture_btn.isChecked() is True
+    # Graphs MUST NOT start logging just from setting voltage or toggling DUT power
+    assert sim_window._manual_logging_active is False
+    assert len(sim_window.plots._t_vals) == 0
+
+    # Explicit Start button starts graph capture; Stop freezes it even while DUT power stays ON
+    sim_window.capture_toggle_btn.click()
+    pump(0.35)
+    assert sim_window._manual_logging_active is True
     pts_on = len(sim_window.plots._t_vals)
     assert pts_on > 0
+
+    sim_window.capture_toggle_btn.click()
+    pts_stopped = len(sim_window.plots._t_vals)
+    pump(0.25)
+    assert len(sim_window.plots._t_vals) == pts_stopped
+
+    # Toggling DUT power OFF while stopped must NOT restart graph logging
+    sim_window.dut_power_switch.click()
+    pump(0.25)
+    assert sim_window._last_hw_status.dut_power_on is False
+    assert len(sim_window.plots._t_vals) == pts_stopped
+
+    # Start again -> Live Capture OFF freezes -> ON resumes
+    sim_window.capture_toggle_btn.click()
+    pump(0.25)
+    assert sim_window.live_capture_btn.isChecked() is True
     sim_window.live_capture_btn.click()
     pts_frozen = len(sim_window.plots._t_vals)
     pump(0.25)
@@ -117,7 +141,10 @@ def test_flow_b_connect_manual_control_and_live_capture(sim_window: MainWindow):
 def test_flow_c_time_based_pause_resume_stop_preserves_graph(sim_window: MainWindow):
     pump = sim_window._pump
     sim_window.connect_btn.click()
-    pump(0.3)
+    deadline = time.monotonic() + 2.0
+    while sim_window._engine.state != SimulationState.READY and time.monotonic() < deadline:
+        pump(0.05)
+    assert sim_window._engine.state == SimulationState.READY
 
     # Pick Battery & Curve dialog, test generic toggle & tooltip hint
     dlg = BatterySelectDialog(
@@ -144,24 +171,29 @@ def test_flow_c_time_based_pause_resume_stop_preserves_graph(sim_window: MainWin
     pump(0.25)
     assert sim_window._engine.state == SimulationState.RUNNING
     assert sim_window._last_hw_status.dut_power_on is False
-    pump(1.0)
+    deadline = time.monotonic() + 2.0
+    while not sim_window._last_hw_status.dut_power_on and time.monotonic() < deadline:
+        pump(0.05)
     assert sim_window._last_hw_status.dut_power_on is True
     assert "auto-enabling DUT power ON" in sim_window.cmd_log_edit.toPlainText()
 
-    # Pause -> active elapsed frozen AND no duplicate graph points stacked
-    sim_window.pause_btn.click()
+    # Pause -> active elapsed frozen, button toggles to "Resume", no duplicate graph points stacked
+    assert sim_window.pause_resume_btn.text() == "Pause"
+    sim_window.pause_resume_btn.click()
     pump(0.15)
     assert sim_window._engine.state == SimulationState.PAUSED
+    assert sim_window.pause_resume_btn.text() == "Resume"
     t_paused = sim_window._engine.active_elapsed_seconds()
     pts_paused = len(sim_window.plots._t_vals)
     pump(0.35)
     assert abs(sim_window._engine.active_elapsed_seconds() - t_paused) < 0.01
     assert len(sim_window.plots._t_vals) == pts_paused
 
-    # Resume -> continues monotonically (no snap-back to 0!)
-    sim_window.resume_btn.click()
+    # Resume -> continues monotonically (no snap-back to 0!), button toggles back to "Pause"
+    sim_window.pause_resume_btn.click()
     pump(0.35)
     assert sim_window._engine.state == SimulationState.RUNNING
+    assert sim_window.pause_resume_btn.text() == "Pause"
     assert len(sim_window.plots._t_vals) > pts_paused
     t_series = list(sim_window.plots._t_vals)
     assert all(t_series[i] <= t_series[i + 1] for i in range(len(t_series) - 1)), (
@@ -219,12 +251,11 @@ def test_flow_e_voltage_validation_and_unit_autoscaling(sim_window: MainWindow):
     sim_window.connect_btn.click()
     pump(0.25)
 
-    # Reject voltage outside DUT limits (configured default 1800-3600 mV)
+    # Reject voltage outside DUT limits automatically (configured default 1800-3600 mV)
     sim_window.manual_mv_spin.setValue(4200)
-    sim_window.apply_voltage_btn.click()
-    pump(0.1)
+    pump(0.3)
     assert sim_window._last_hw_status.voltage_setpoint_mv is None
-    assert any("Unsafe Voltage Rejected" in m[1] for m in sim_window._modals)
+    assert "Unsafe Voltage Rejected" in sim_window.cmd_log_edit.toPlainText()
 
     # Smart unit auto-scaling (µA -> mA at 1 mA, µAh -> mAh at 1 mAh)
     sim_window.plots.clear_live_data()

@@ -38,10 +38,11 @@ from PySide6.QtWidgets import (
 
 from battery.profile_manager import NormalizedCurve
 from config.settings import MAX_GUI_PLOT_POINTS
+from gui.live_current_canvas import LiveCurrentCanvas, LiveLogicStrip, LiveOverviewStrip
 from gui.theme import ThemePalette
 from gui.widgets import format_charge, format_current
 
-pg.setConfigOptions(antialias=True, useOpenGL=False)
+pg.setConfigOptions(antialias=False, useOpenGL=False)
 
 LOGIC_CHANNEL_COLORS: tuple[str, ...] = (
     "#38bdf8",  # D0 - Sky Blue
@@ -249,6 +250,16 @@ class TelemetryPlotsWidget(QWidget):
         self._wf_i = _FloatArrayBuffer(initial_capacity=16384, max_points=self._max_wf_points)
         self._wf_dig_buf = np.empty(16384, dtype=np.uint8)
         self._wf_dig_n = 0
+        self._peak_wf_i_abs: float = 0.0
+        self._peak_cap_mah_abs: float = 0.0
+        self._wf_dirty: bool = False
+        self._last_aux_refresh_mono: float = 0.0
+        self._last_logic_refresh_mono: float = 0.0
+        self._last_unit_drawn: str = "uA"
+        self._last_refresh_cost_ms: float = 0.0
+        self._last_x_range_drawn: tuple[float, float] = (0.0, 0.0)
+        self._last_y_range_drawn: tuple[float, float] = (0.0, 0.0)
+        self._next_allowed_refresh_mono: float = 0.0
 
         # Exact batch-level series for accurate WINDOW (overall) & SELECTION stats
         self._max_stats_points = 100_000
@@ -361,84 +372,31 @@ class TelemetryPlotsWidget(QWidget):
 
         logger_lay.addLayout(toolbar)
 
-        # Hero Current Plot with Shift+Drag LinearRegionItem selection
-        self._current_x_axis = _AbsoluteTimeAxis("bottom")
-        self._current_vb = _CurrentViewBox()
-        self._current_vb.selection_dragged.connect(self._on_shift_drag_selection)
-        self._current_vb.user_panned_or_zoomed.connect(self._on_user_interacted_with_main_plot)
-        self.current_plot = pg.PlotWidget(
+        # Hero Current Plot — immediate-mode QPainter canvas for true 60 FPS rendering
+        self.current_plot = LiveCurrentCanvas(
+            palette=palette,
             title="Current Consumption vs Time  (Shift+Drag to select)",
-            axisItems={"bottom": self._current_x_axis},
-            viewBox=self._current_vb,
+            parent=logger_tab,
         )
-        self.current_plot.setLabel("left", "Current", units="µA")
-        self.current_plot.setLabel("bottom", "Time", units="s")
-        # Mouse dragging pans left/right along Time only; Y auto-scales to visible window unless locked
-        self.current_plot.setMouseEnabled(x=True, y=False)
-        self.current_plot.enableAutoRange(axis=pg.ViewBox.YAxis, enable=False)
-        self._current_curve = self.current_plot.plot(
-            [], [],
-            pen=pg.mkPen(palette.current_line, width=1.4),
-        )
-        self._current_curve.setDownsampling(auto=True, method="peak")
-        self._current_curve.setClipToView(True)
-        self._selection_region = pg.LinearRegionItem(
-            values=[0.0, 1.0],
-            brush=pg.mkBrush(148, 163, 184, 55),
-            pen=pg.mkPen("#94a3b8", width=1.4, style=Qt.PenStyle.DashLine),
-            hoverPen=pg.mkPen(palette.accent, width=1.8),
-        )
-        self._selection_region.setZValue(10)
-        self._selection_region.setVisible(False)
+        self.current_plot.selection_dragged.connect(self._on_shift_drag_selection)
+        self.current_plot.user_panned_or_zoomed.connect(self._on_user_interacted_with_main_plot)
+        self._current_x_axis = self.current_plot.getAxis("bottom")
+        self._selection_region = self.current_plot.selection_region
         self._selection_region.sigRegionChanged.connect(self._recompute_selection_stats)
-        self.current_plot.addItem(self._selection_region)
         self.current_plot.sigXRangeChanged.connect(self._on_current_x_range_changed)
         logger_lay.addWidget(self.current_plot, stretch=6)
 
-        # Compact adaptive Digital Channels strip (height scales with active channel count)
+        # Compact adaptive Digital Channels strip — immediate-mode QPainter, pixel-aligned with Current chart
         self._logic_x_axis = _AbsoluteTimeAxis("bottom")
-        self.logic_plot = pg.PlotWidget(axisItems={"bottom": self._logic_x_axis})
-        self.logic_plot.setLabel("left", "")
-        self.logic_plot.hideAxis("bottom")
-        self.logic_plot.setXLink(self.current_plot)
-        self.logic_plot.setMouseEnabled(y=False)
-        self._logic_curves: dict[int, pg.PlotDataItem] = {}
-        for ch in range(8):
-            lc = self.logic_plot.plot(
-                [], [],
-                pen=pg.mkPen(LOGIC_CHANNEL_COLORS[ch], width=1.6),
-            )
-            lc.setDownsampling(auto=True, method="peak")
-            lc.setClipToView(True)
-            self._logic_curves[ch] = lc
+        self.logic_plot = LiveLogicStrip(palette=palette, colors=LOGIC_CHANNEL_COLORS, parent=logger_tab)
         logger_lay.addWidget(self.logic_plot, stretch=0)
         self._update_logic_strip_geometry()
 
-        # Whole-capture overview/preview strip with draggable gray viewport box (nRF PP v4.4.1 style)
-        self.overview_plot = pg.PlotWidget()
-        self.overview_plot.setFixedHeight(56)
-        self.overview_plot.hideAxis("left")
-        self.overview_plot.hideAxis("bottom")
-        self.overview_plot.setMouseEnabled(x=False, y=False)
-        self.overview_plot.setMenuEnabled(False)
-        self.overview_plot.getViewBox().setDefaultPadding(0.02)
-        self.overview_plot.setToolTip("Full capture overview — drag or resize the gray box to pan/zoom, or click to jump.")
-        self._overview_curve = self.overview_plot.plot(
-            [], [],
-            pen=pg.mkPen(palette.current_line, width=1.1),
-        )
-        self._overview_region = pg.LinearRegionItem(
-            values=[0.0, 1.0],
-            brush=pg.mkBrush(148, 163, 184, 72),
-            pen=pg.mkPen("#94a3b8", width=1.2),
-            hoverBrush=pg.mkBrush(148, 163, 184, 96),
-            hoverPen=pg.mkPen(palette.accent, width=1.4),
-        )
-        self._overview_region.setZValue(10)
-        self._overview_region.setVisible(False)
+        # Whole-capture overview/preview strip — immediate-mode QPainter with draggable gray viewport box
+        self.overview_plot = LiveOverviewStrip(palette=palette, parent=logger_tab)
+        self._overview_curve = self.overview_plot.curve
+        self._overview_region = self.overview_plot.region
         self._overview_region.sigRegionChanged.connect(self._on_overview_region_changed)
-        self.overview_plot.addItem(self._overview_region)
-        self.overview_plot.scene().sigMouseClicked.connect(self._on_overview_clicked)
         logger_lay.addWidget(self.overview_plot, stretch=0)
 
         # Ultra-compact WINDOW | SELECTION Stats strip
@@ -546,11 +504,8 @@ class TelemetryPlotsWidget(QWidget):
 
         self._plots = (
             self.voltage_plot,
-            self.current_plot,
             self.soc_plot,
             self.capacity_plot,
-            self.logic_plot,
-            self.overview_plot,
         )
         for p in self._plots:
             p.getAxis("left").enableAutoSIPrefix(False)
@@ -562,6 +517,7 @@ class TelemetryPlotsWidget(QWidget):
         self.sel_zoom_btn.clicked.connect(self._on_zoom_to_selection)
         self.sel_clear_btn.clicked.connect(self._on_clear_selection)
 
+        self.tabs.currentChanged.connect(lambda _idx: self.refresh(force=True))
         self.apply_theme(palette)
         self._style_window_buttons()
 
@@ -579,6 +535,7 @@ class TelemetryPlotsWidget(QWidget):
         self._lock_y_axis = bool(checked)
         self.current_plot.enableAutoRange(axis=pg.ViewBox.YAxis, enable=False)
         if not self._lock_y_axis:
+            self._last_y_range_drawn = (float("nan"), float("nan"))
             self._auto_scale_visible_y()
 
     def _auto_scale_visible_y(self, x_lo: Optional[float] = None, x_hi: Optional[float] = None) -> None:
@@ -602,9 +559,17 @@ class TelemetryPlotsWidget(QWidget):
         finite = slice_i[np.isfinite(slice_i)]
         if finite.size == 0:
             return
+        raw_min = float(np.min(finite))
+        raw_max = float(np.max(finite))
+        # Auto-switch graph Y-axis unit (µA <-> mA) based on the VISIBLE window peak
+        vis_peak_ua = max(abs(raw_min), abs(raw_max))
+        prev_unit = self._current_unit
+        self._update_current_unit(vis_peak_ua)
+        if self._current_unit != prev_unit:
+            self._last_y_range_drawn = (float("nan"), float("nan"))
         scale = 1000.0 if self._current_unit == "mA" else 1.0
-        y_min = float(np.min(finite)) / scale
-        y_max = float(np.max(finite)) / scale
+        y_min = raw_min / scale
+        y_max = raw_max / scale
         min_span = 0.1 if self._current_unit == "mA" else 1.0
         if y_min >= 0.0:
             y_lo = 0.0
@@ -613,17 +578,19 @@ class TelemetryPlotsWidget(QWidget):
             span = max(y_max - y_min, min_span)
             y_lo = y_min - 0.08 * span
             y_hi = y_max + 0.08 * span
+        # Skip redundant setYRange calls that trigger extra full repaints
+        prev_lo, prev_hi = self._last_y_range_drawn
+        if abs(y_lo - prev_lo) < 1e-6 and abs(y_hi - prev_hi) < 1e-6:
+            return
+        self._last_y_range_drawn = (y_lo, y_hi)
         self.current_plot.setYRange(y_lo, y_hi, padding=0.0)
 
     def _on_rel_abs_toggled(self, checked: bool) -> None:
-        self._current_x_axis.absolute_mode = bool(checked)
+        self.current_plot.set_time_axis_mode(bool(checked), self._last_epoch_start_s)
         self._logic_x_axis.absolute_mode = bool(checked)
-        self._current_x_axis.epoch_start_s = self._last_epoch_start_s
         self._logic_x_axis.epoch_start_s = self._last_epoch_start_s
         self.rel_abs_btn.setText("Absolute" if checked else "Relative")
         self.current_plot.setLabel("bottom", "Wall Clock" if checked else "Elapsed Time", units="" if checked else "s")
-        self.current_plot.getAxis("bottom").picture = None
-        self.current_plot.update()
 
     def _style_digital_button(self, channel: int, enabled: bool) -> None:
         btn = self._dig_buttons[channel]
@@ -667,22 +634,16 @@ class TelemetryPlotsWidget(QWidget):
         pixmap.save(path_str, "PNG")
 
     def _update_logic_strip_geometry(self) -> None:
-        """Adapt logic plot height & Y-axis labels to exact count of enabled channels."""
+        """Adapt logic strip height & labels to exact count of enabled channels."""
         if not self._show_digital_strip:
             self.logic_plot.setVisible(False)
             return
         active = sorted(self._active_digital_channels)
-        count = len(active)
-        if count == 0:
+        if not active:
             self.logic_plot.setVisible(False)
             return
         self.logic_plot.setVisible(True)
-        # 12 px vertical padding + 22 px per active digital channel
-        target_height = 12 + count * 22
-        self.logic_plot.setFixedHeight(target_height)
-        ticks = [(idx + 0.36, f"D{ch}") for idx, ch in enumerate(active)]
-        self.logic_plot.getAxis("left").setTicks([ticks])
-        self.logic_plot.setYRange(-0.12, count + 0.02, padding=0.0)
+        self.logic_plot.set_channels(active)
 
     def _toggle_digital_channel(self, channel: int, enabled: bool) -> None:
         if enabled:
@@ -691,7 +652,7 @@ class TelemetryPlotsWidget(QWidget):
             self._active_digital_channels.discard(channel)
         self._style_digital_button(channel, enabled)
         self._update_logic_strip_geometry()
-        self.refresh()
+        self.refresh(force=True)
 
     def _style_window_buttons(self) -> None:
         for secs, btn in self._window_buttons.items():
@@ -740,6 +701,7 @@ class TelemetryPlotsWidget(QWidget):
         finally:
             self._syncing_overview = False
         self._auto_scale_visible_y(lo, hi)
+        self._render_visible_current(lo, hi, update_logic=True)
 
     def _on_overview_region_changed(self) -> None:
         if self._syncing_overview or len(self._wf_t) == 0:
@@ -757,10 +719,11 @@ class TelemetryPlotsWidget(QWidget):
         self._style_window_buttons()
         self._syncing_overview = True
         try:
-            self.current_plot.setXRange(lo, hi, padding=0.0)
+            self.current_plot.setXRange(lo, hi, padding=0.0, emit_signal=False)
         finally:
             self._syncing_overview = False
         self._auto_scale_visible_y(lo, hi)
+        self._render_visible_current(lo, hi, update_logic=True)
 
     def _on_overview_clicked(self, event) -> None:
         if len(self._wf_t) == 0 or event.button() != Qt.MouseButton.LeftButton:
@@ -785,10 +748,11 @@ class TelemetryPlotsWidget(QWidget):
         self._syncing_overview = True
         try:
             self._overview_region.setRegion((new_lo, new_hi))
-            self.current_plot.setXRange(new_lo, new_hi, padding=0.0)
+            self.current_plot.setXRange(new_lo, new_hi, padding=0.0, emit_signal=False)
         finally:
             self._syncing_overview = False
         self._auto_scale_visible_y(new_lo, new_hi)
+        self._render_visible_current(new_lo, new_hi, update_logic=True)
 
     def _sync_overview_to_full_range(self, lo: float, hi: float) -> None:
         if len(self._wf_t) == 0:
@@ -818,11 +782,12 @@ class TelemetryPlotsWidget(QWidget):
                 hi = max(lo + 0.01, end_t)
             self._syncing_overview = True
             try:
-                self.current_plot.setXRange(lo, hi, padding=0.01)
+                self.current_plot.setXRange(lo, hi, padding=0.01, emit_signal=False)
             finally:
                 self._syncing_overview = False
             self._sync_overview_to_full_range(lo, hi)
             self._auto_scale_visible_y(lo, hi)
+            self._render_visible_current(lo, hi, update_logic=True)
 
     def _on_select_region_activate(self) -> None:
         t_arr = self._wf_t.view()
@@ -857,11 +822,12 @@ class TelemetryPlotsWidget(QWidget):
             self._style_window_buttons()
             self._syncing_overview = True
             try:
-                self.current_plot.setXRange(lo, hi, padding=0.01)
+                self.current_plot.setXRange(lo, hi, padding=0.01, emit_signal=False)
             finally:
                 self._syncing_overview = False
             self._sync_overview_to_full_range(lo, hi)
             self._auto_scale_visible_y(lo, hi)
+            self._render_visible_current(lo, hi, update_logic=True)
 
     def _on_clear_selection(self) -> None:
         self._selection_region.setVisible(False)
@@ -906,11 +872,12 @@ class TelemetryPlotsWidget(QWidget):
             charge_mah = 0.0
             energy_mwh = 0.0
         dt_txt = f"{dt_s:.3f} s" if dt_s < 10.0 else f"{dt_s:.2f} s"
+        # Auto-scale each reading independently (e.g. 0.3 µA, 398.0 µA, 176.076 mA)
         return (
-            format_current(avg_ua, force_unit=self._current_unit),
-            format_current(max_ua, force_unit=self._current_unit),
+            format_current(avg_ua),
+            format_current(max_ua),
             dt_txt,
-            format_charge(charge_mah, force_unit=self._charge_unit),
+            format_charge(charge_mah),
             f"{energy_mwh:.4f} mWh" if energy_mwh >= 0.01 else f"{energy_mwh * 1000.0:.2f} µWh",
             dt_s,
         )
@@ -957,13 +924,12 @@ class TelemetryPlotsWidget(QWidget):
 
     def apply_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
+        self.current_plot.apply_theme(palette)
+        self.logic_plot.apply_theme(palette)
+        self.overview_plot.apply_theme(palette)
         for plot in self._plots:
             plot.setBackground(palette.bg_plot)
-            if plot is self.overview_plot:
-                plot.showGrid(x=False, y=False)
-                plot.setStyleSheet(f"border: 1px solid {palette.border}; border-radius: 3px;")
-            else:
-                plot.showGrid(x=True, y=True, alpha=palette.grid_alpha)
+            plot.showGrid(x=True, y=True, alpha=palette.grid_alpha)
             for axis_name in ("left", "bottom"):
                 axis = plot.getAxis(axis_name)
                 axis.setTextPen(pg.mkPen(palette.text_secondary))
@@ -973,24 +939,10 @@ class TelemetryPlotsWidget(QWidget):
                 title_item.setAttr("color", palette.text_primary)
         self._ref_curve.setPen(pg.mkPen(palette.ref_curve_line, width=2, style=Qt.PenStyle.DashLine))
         self._voltage_curve.setPen(pg.mkPen(palette.voltage_line, width=2.2))
-        self._current_curve.setPen(pg.mkPen(palette.current_line, width=1.0))
-        self._overview_curve.setPen(pg.mkPen(palette.current_line, width=0.9))
         self._soc_curve.setPen(pg.mkPen(palette.soc_line, width=2.0))
         self._capacity_curve.setPen(pg.mkPen(palette.capacity_line, width=2.0))
-        sel_rgb = (148, 163, 184, 52) if palette.name == "dark" else (100, 116, 139, 48)
-        ov_rgb = (148, 163, 184, 72) if palette.name == "dark" else (100, 116, 139, 68)
-        edge_col = "#cbd5e1" if palette.name == "dark" else "#64748b"
-        self._selection_region.setBrush(pg.mkBrush(*sel_rgb))
-        for line in self._selection_region.lines:
-            line.setPen(pg.mkPen(edge_col, width=1.4, style=Qt.PenStyle.DashLine))
-            line.setHoverPen(pg.mkPen(palette.accent, width=1.8))
-        self._overview_region.setBrush(pg.mkBrush(*ov_rgb))
-        for line in self._overview_region.lines:
-            line.setPen(pg.mkPen(edge_col, width=1.1))
-            line.setHoverPen(pg.mkPen(palette.accent, width=1.5))
         self._style_window_buttons()
         for ch in range(8):
-            self._logic_curves[ch].setPen(pg.mkPen(LOGIC_CHANNEL_COLORS[ch], width=1.6))
             self._style_digital_button(ch, ch in self._active_digital_channels)
 
     def reset_view(self) -> None:
@@ -1002,19 +954,17 @@ class TelemetryPlotsWidget(QWidget):
             plot.enableAutoRange(axis=pg.ViewBox.XYAxes, enable=True)
             plot.autoRange(padding=0.05)
         self.soc_plot.setYRange(0, 105)
-        self.logic_plot.enableAutoRange(axis=pg.ViewBox.YAxis, enable=True)
-        self.overview_plot.enableAutoRange(axis=pg.ViewBox.XYAxes, enable=True)
-        self.overview_plot.autoRange(padding=0.02)
         t_arr = self._wf_t.view()
         if t_arr.size:
             t_min, t_max = float(t_arr[0]), max(float(t_arr[0]) + 0.01, float(t_arr[-1]))
             self._syncing_overview = True
             try:
-                self.current_plot.setXRange(t_min, t_max, padding=0.01)
+                self.current_plot.setXRange(t_min, t_max, padding=0.0, emit_signal=False)
             finally:
                 self._syncing_overview = False
             self._sync_overview_to_full_range(t_min, t_max)
             self._auto_scale_visible_y(t_min, t_max)
+            self._render_visible_current(t_min, t_max, update_logic=True)
         else:
             self.current_plot.enableAutoRange(axis=pg.ViewBox.XAxis, enable=True)
 
@@ -1064,12 +1014,21 @@ class TelemetryPlotsWidget(QWidget):
         self._wf_t.clear()
         self._wf_i.clear()
         self._wf_dig_n = 0
+        self._peak_wf_i_abs = 0.0
+        self._peak_cap_mah_abs = 0.0
+        self._wf_dirty = False
+        self._last_aux_refresh_mono = 0.0
+        self._last_logic_refresh_mono = 0.0
+        self._last_unit_drawn = "uA"
+        self._last_x_range_drawn = (0.0, 0.0)
+        self._last_y_range_drawn = (0.0, 0.0)
+        self._next_allowed_refresh_mono = 0.0
         self._stats_t.clear()
         self._stats_i_mean.clear()
         self._stats_i_max.clear()
         self._stats_v.clear()
         self._last_epoch_start_s = time.time()
-        self._current_x_axis.epoch_start_s = self._last_epoch_start_s
+        self.current_plot.set_time_axis_mode(self._current_x_axis.absolute_mode, self._last_epoch_start_s)
         self._logic_x_axis.epoch_start_s = self._last_epoch_start_s
         self._current_unit = "uA"
         self._charge_unit = "uAh"
@@ -1078,14 +1037,12 @@ class TelemetryPlotsWidget(QWidget):
         self._sample_rate_hz = 0.0
         self.rate_lbl.setText("Rate: -- kS/s")
         self._voltage_curve.setData([], [])
-        self._current_curve.setData([], [])
-        self._overview_curve.setData([], [])
-        self._overview_region.setVisible(False)
+        self.current_plot.clear_waveform()
+        self.overview_plot.clear()
+        self.logic_plot.clear()
         self._soc_curve.setData([], [])
         self._capacity_curve.setData([], [])
         self._position_marker.setData([], [])
-        for curve in self._logic_curves.values():
-            curve.setData([], [])
         self._on_clear_selection()
         for lbl in (
             self._win_avg_lbl,
@@ -1121,9 +1078,16 @@ class TelemetryPlotsWidget(QWidget):
         i_chunk: np.ndarray,
         dig_chunk: np.ndarray,
     ) -> None:
+        if i_chunk.size:
+            finite_c = i_chunk[np.isfinite(i_chunk)]
+            if finite_c.size:
+                c_peak = float(np.max(np.abs(finite_c)))
+                if c_peak > self._peak_wf_i_abs:
+                    self._peak_wf_i_abs = c_peak
         self._wf_t.extend(t_chunk)
         self._wf_i.extend(i_chunk)
         self._extend_wf_dig(dig_chunk)
+        self._wf_dirty = True
         if len(self._wf_t) > self._max_wf_points:
             target = self._max_wf_points // 2
             t_comp, i_comp, d_comp = _downsample_peak_envelope(
@@ -1172,6 +1136,8 @@ class TelemetryPlotsWidget(QWidget):
         consumed_mah: float,
     ) -> None:
         """Record a point in the full-run discharge-curve history without losing t=0."""
+        if math.isfinite(consumed_mah) and abs(consumed_mah) > self._peak_cap_mah_abs:
+            self._peak_cap_mah_abs = abs(consumed_mah)
         n = len(self._curve_t_vals)
         if n == 0 or n == 1:
             self._curve_t_vals.append(elapsed_s)
@@ -1212,7 +1178,7 @@ class TelemetryPlotsWidget(QWidget):
     ) -> None:
         if not self._t_vals:
             self._last_epoch_start_s = time.time() - elapsed_s
-            self._current_x_axis.epoch_start_s = self._last_epoch_start_s
+            self.current_plot.set_time_axis_mode(self._current_x_axis.absolute_mode, self._last_epoch_start_s)
             self._logic_x_axis.epoch_start_s = self._last_epoch_start_s
         v_val = voltage_v if voltage_v is not None else float("nan")
         d_val = int(digital_mask) & 0xFF
@@ -1246,7 +1212,7 @@ class TelemetryPlotsWidget(QWidget):
         """Ingest a high-resolution measurement batch with peak-preserving waveform downsampling."""
         if not self._t_vals:
             self._last_epoch_start_s = time.time() - elapsed_end_s
-            self._current_x_axis.epoch_start_s = self._last_epoch_start_s
+            self.current_plot.set_time_axis_mode(self._current_x_axis.absolute_mode, self._last_epoch_start_s)
             self._logic_x_axis.epoch_start_s = self._last_epoch_start_s
 
         v_val = voltage_v if voltage_v is not None else float("nan")
@@ -1309,92 +1275,121 @@ class TelemetryPlotsWidget(QWidget):
         self._append_stats_point(end_t, mean_current_ua, max_current_ua, v_val)
         self._append_curve_point(end_t, v_val, soc_percent, consumed_mah)
 
-    def refresh(self) -> None:
-        """Push buffered arrays into PyQtGraph items and update overview + window/selection stats."""
+    def _render_visible_current(self, x_lo: float, x_hi: float, update_logic: bool = False) -> None:
+        """Slice and render ONLY the visible X window with coalesced painting and fast finite path."""
         wf_t = self._wf_t.view()
         if wf_t.size == 0:
             return
         wf_i = self._wf_i.view()
         wf_d = self._wf_dig_buf[: self._wf_dig_n]
+        i0 = max(0, int(np.searchsorted(wf_t, x_lo, side="left")) - 2)
+        i1 = min(int(wf_t.size), int(np.searchsorted(wf_t, x_hi, side="right")) + 2)
+        if i1 <= i0:
+            i0, i1 = 0, int(wf_t.size)
+        t_slice = wf_t[i0:i1]
+        i_slice = wf_i[i0:i1]
+        d_slice = wf_d[i0:i1] if (update_logic and self._show_digital_strip and wf_d.size == wf_t.size) else None
 
+        i_display = i_slice / 1000.0 if self._current_unit == "mA" else i_slice
+        plot_w = max(400, int(self.current_plot.width()))
+        max_pts = min(1800, max(600, plot_w))
+        pt_t, pt_i, pt_d = _downsample_peak_envelope(t_slice, i_display, max_points=max_pts, dig_arr=d_slice)
+        self.current_plot.set_waveform(pt_t, pt_i, is_finite=bool(np.all(np.isfinite(pt_i))))
+
+        if update_logic and self._show_digital_strip:
+            if pt_d is not None and pt_d.size == pt_t.size:
+                self.logic_plot.set_data(pt_t, pt_d, x_lo, x_hi)
+            else:
+                self.logic_plot.clear()
+
+    def refresh(self, force: bool = False, respect_pacing: bool = False) -> None:
+        """Render visible waveform with coalesced painting and throttle heavy aux updates to 4 Hz."""
+        wf_t = self._wf_t.view()
+        if wf_t.size == 0:
+            return
+        if not force and not self._wf_dirty:
+            return
+        now = time.monotonic()
+        if respect_pacing and not force and now < self._next_allowed_refresh_mono:
+            return
+        frame_t0 = time.perf_counter()
+        self._wf_dirty = False
+
+        wf_i = self._wf_i.view()
+        t_min = float(wf_t[0])
+        t_max = float(wf_t[-1])
+
+        # Keep charge unit tracking running peak; current unit auto-switches per visible window inside _auto_scale_visible_y()
+        prev_unit = self._last_unit_drawn
+        c_unit = self._update_charge_unit(self._peak_cap_mah_abs)
+
+        is_first_aux = self._last_aux_refresh_mono == 0.0
+        do_aux = force or is_first_aux or (now - self._last_aux_refresh_mono >= 0.25)
+        do_logic = force or is_first_aux or (now - self._last_logic_refresh_mono >= 0.05)
+
+        # Coalesce X/Y range + curve updates into ONE single paint pass per widget
+        self.current_plot.setUpdatesEnabled(False)
+        try:
+            if self._follow_live:
+                if self._time_window_s is not None:
+                    lo = max(t_min, t_max - self._time_window_s)
+                    hi = max(lo + 0.01, t_max)
+                else:
+                    lo = t_min
+                    hi = max(t_min + 0.01, t_max)
+                self._syncing_overview = True
+                try:
+                    self.current_plot.setXRange(lo, hi, padding=0.0, emit_signal=False)
+                finally:
+                    self._syncing_overview = False
+                self._auto_scale_visible_y(lo, hi)
+            else:
+                vr_x = self.current_plot.viewRange()[0]
+                lo, hi = float(vr_x[0]), float(vr_x[1])
+                self._auto_scale_visible_y(lo, hi)
+
+            i_unit = self._current_unit
+            self._last_unit_drawn = i_unit
+            if self.tabs.currentIndex() == 0 or force or i_unit != prev_unit:
+                self._render_visible_current(lo, hi, update_logic=do_logic)
+                if do_logic:
+                    self._last_logic_refresh_mono = now
+        finally:
+            self.current_plot.setUpdatesEnabled(True)
+
+        if not do_aux:
+            self._last_refresh_cost_ms = (time.perf_counter() - frame_t0) * 1000.0
+            if self._last_refresh_cost_ms > 20.0:
+                self._next_allowed_refresh_mono = time.monotonic() + min(0.1, self._last_refresh_cost_ms * 0.002)
+            return
+        self._last_aux_refresh_mono = now
+
+        # Whole-capture overview minimap & viewport box (pure QPainter — < 1 ms)
+        if (self._show_minimap and self.tabs.currentIndex() == 0) or force:
+            ov_t, ov_i_raw, _ = _downsample_peak_envelope(wf_t, wf_i, max_points=1000)
+            ov_i = ov_i_raw / 1000.0 if i_unit == "mA" else ov_i_raw
+            self.overview_plot.set_waveform(ov_t, ov_i, t_min=t_min, t_max=max(t_min + 0.01, t_max))
+            if self._follow_live:
+                self._sync_overview_to_full_range(lo, hi)
+
+        # Update Discharge Curves tab only when visible, forced, or on initial populate
+        if self.tabs.currentIndex() == 1 or force or is_first_aux:
+            ct_arr = np.asarray(self._curve_t_vals, dtype=np.float64)
+            cv_arr = np.asarray(self._curve_v_vals, dtype=np.float64)
+            cs_arr = np.asarray(self._curve_soc_vals, dtype=np.float64)
+            cc_mah = np.asarray(self._curve_cap_vals_mah, dtype=np.float64)
+            cc_display = cc_mah * 1000.0 if c_unit == "uAh" else cc_mah
+            self._voltage_curve.setData(ct_arr, cv_arr, connect="finite")
+            self._soc_curve.setData(ct_arr, cs_arr, connect="finite")
+            self._capacity_curve.setData(ct_arr, cc_display, connect="finite")
+            if cv_arr.size and np.isfinite(cv_arr[-1]):
+                self._position_marker.setData([ct_arr[-1]], [cv_arr[-1]])
+
+        # Update WINDOW (overall complete capture) stats from exact batch means
         st_t = self._stats_t.view()
         st_im = self._stats_i_mean.view()
         st_ix = self._stats_i_max.view()
         st_v = self._stats_v.view()
-
-        ct_arr = np.asarray(self._curve_t_vals, dtype=np.float64)
-        cv_arr = np.asarray(self._curve_v_vals, dtype=np.float64)
-        cs_arr = np.asarray(self._curve_soc_vals, dtype=np.float64)
-        cc_mah = np.asarray(self._curve_cap_vals_mah, dtype=np.float64)
-
-        finite_wf_i = wf_i[np.isfinite(wf_i)]
-        peak_i = float(np.max(np.abs(finite_wf_i))) if finite_wf_i.size else 0.0
-        if st_ix.size:
-            finite_st_ix = st_ix[np.isfinite(st_ix)]
-            if finite_st_ix.size:
-                peak_i = max(peak_i, float(np.max(np.abs(finite_st_ix))))
-        i_unit = self._update_current_unit(peak_i)
-        i_display = wf_i / 1000.0 if i_unit == "mA" else wf_i
-
-        finite_cc = cc_mah[np.isfinite(cc_mah)]
-        max_c = float(np.max(np.abs(finite_cc))) if finite_cc.size else 0.0
-        c_unit = self._update_charge_unit(max_c)
-        cc_display = cc_mah * 1000.0 if c_unit == "uAh" else cc_mah
-
-        self._voltage_curve.setData(ct_arr, cv_arr, connect="finite")
-        self._current_curve.setData(wf_t, i_display, connect="finite")
-        self._soc_curve.setData(ct_arr, cs_arr, connect="finite")
-        self._capacity_curve.setData(ct_arr, cc_display, connect="finite")
-
-        t_min = float(wf_t[0])
-        t_max = float(wf_t[-1])
-
-        # Update compact whole-capture overview preview (<= 1,500 peak-preserving points)
-        if self._show_minimap:
-            ov_t, ov_i, _ = _downsample_peak_envelope(wf_t, i_display, max_points=1500)
-            self._overview_curve.setData(ov_t, ov_i, connect="finite")
-            self.overview_plot.setXRange(t_min, max(t_min + 0.01, t_max), padding=0.0)
-            self.overview_plot.enableAutoRange(axis=pg.ViewBox.YAxis, enable=True)
-
-        if self._follow_live:
-            if self._time_window_s is not None:
-                lo = max(t_min, t_max - self._time_window_s)
-                hi = max(lo + 0.01, t_max)
-                self._syncing_overview = True
-                try:
-                    self.current_plot.setXRange(lo, hi, padding=0.01)
-                finally:
-                    self._syncing_overview = False
-                self._sync_overview_to_full_range(lo, hi)
-                self._auto_scale_visible_y(lo, hi)
-            else:
-                self._syncing_overview = True
-                try:
-                    self.current_plot.setXRange(t_min, max(t_min + 0.01, t_max), padding=0.01)
-                finally:
-                    self._syncing_overview = False
-                self._sync_overview_to_full_range(t_min, max(t_min + 0.01, t_max))
-                self._auto_scale_visible_y(t_min, max(t_min + 0.01, t_max))
-        else:
-            self._auto_scale_visible_y()
-
-        if cv_arr.size and np.isfinite(cv_arr[-1]):
-            self._position_marker.setData([ct_arr[-1]], [cv_arr[-1]])
-
-        # Render active digital channels D0–D7 stacked cleanly (sorted to match Y-axis ticks)
-        active_sorted = sorted(self._active_digital_channels)
-        active_pos = {ch: float(idx) for idx, ch in enumerate(active_sorted)}
-        for ch in range(8):
-            curve = self._logic_curves[ch]
-            if ch in active_pos and wf_d.size == wf_t.size:
-                bit = ((wf_d >> ch) & 1).astype(np.float64) * 0.72 + active_pos[ch]
-                curve.setData(wf_t, bit, stepMode=False)
-            else:
-                curve.setData([], [])
-        if active_sorted:
-            self.logic_plot.setYRange(-0.12, len(active_sorted) + 0.02, padding=0.0)
-
-        # Update WINDOW (overall complete capture) stats from exact batch means
         avg_s, max_s, dt_s, q_s, e_s, _ = self._compute_stats_slice(st_t, st_im, st_v, st_ix)
         self._win_avg_lbl.setText(avg_s)
         self._win_max_lbl.setText(max_s)
@@ -1403,6 +1398,9 @@ class TelemetryPlotsWidget(QWidget):
         self._win_energy_lbl.setText(e_s)
         if self._selection_region.isVisible():
             self._recompute_selection_stats()
+        self._last_refresh_cost_ms = (time.perf_counter() - frame_t0) * 1000.0
+        if self._last_refresh_cost_ms > 20.0:
+            self._next_allowed_refresh_mono = time.monotonic() + min(0.1, self._last_refresh_cost_ms * 0.002)
 
     def load_series(
         self,
@@ -1432,5 +1430,5 @@ class TelemetryPlotsWidget(QWidget):
             self._dig_vals.append(0)
             self._append_stats_point(tf_v, imf_v, imf_v, vf_v)
             self._append_curve_point(tf_v, vf_v, sf_v, cf_v)
-        self.refresh()
+        self.refresh(force=True)
         self.reset_view()

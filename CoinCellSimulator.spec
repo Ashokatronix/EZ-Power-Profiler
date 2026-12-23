@@ -11,6 +11,7 @@ a = Analysis(
     binaries=[],
     datas=[
         (str(project_root / "profiles"), "profiles"),
+        (str(project_root / "gui" / "assets"), "gui/assets"),
     ],
     hiddenimports=[
         "ppk2_api",

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QPainter, QPainterPath
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -134,13 +136,74 @@ class KpiCard(QFrame):
         layout.addWidget(self._value_lbl)
         layout.addWidget(self._sub_lbl)
         self._sub_lbl.setVisible(bool(subtitle))
+        self._last_value: str = initial_value
+        self._last_color: str | None = None
+        self._last_subtitle: str = subtitle
 
     def set_value(self, value: str, subtitle: str | None = None, color: str | None = None) -> None:
-        self._value_lbl.setText(value)
-        if color:
-            self._value_lbl.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {color};")
-        else:
-            self._value_lbl.setStyleSheet("font-size: 13px; font-weight: 700;")
-        if subtitle is not None:
+        if value != self._last_value:
+            self._last_value = value
+            self._value_lbl.setText(value)
+        if color != self._last_color:
+            self._last_color = color
+            if color:
+                self._value_lbl.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {color};")
+            else:
+                self._value_lbl.setStyleSheet("font-size: 13px; font-weight: 700;")
+        if subtitle is not None and subtitle != self._last_subtitle:
+            self._last_subtitle = subtitle
             self._sub_lbl.setText(subtitle)
             self._sub_lbl.setVisible(bool(subtitle))
+
+
+class ToggleSwitch(QAbstractButton):
+    """Sleek pill-shaped toggle switch matching nRF Power Profiler v4.4.1."""
+
+    def __init__(
+        self,
+        parent=None,
+        on_color: str = "#22c55e",
+        off_color: str = "#475569",
+        thumb_color: str = "#f8fafc",
+    ) -> None:
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(44, 22)
+        self._on_color = QColor(on_color)
+        self._off_color = QColor(off_color)
+        self._thumb_color = QColor(thumb_color)
+        self.toggled.connect(lambda _c: self.update())
+
+    def set_colors(self, on_color: str, off_color: str, thumb_color: str = "#f8fafc") -> None:
+        self._on_color = QColor(on_color)
+        self._off_color = QColor(off_color)
+        self._thumb_color = QColor(thumb_color)
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802 (Qt API)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w = float(self.width())
+        h = float(self.height())
+        radius = h / 2.0
+
+        track_color = self._on_color if self.isChecked() else self._off_color
+        if not self.isEnabled():
+            track_color = QColor(track_color)
+            track_color.setAlpha(110)
+
+        track = QPainterPath()
+        track.addRoundedRect(QRectF(1.0, 1.0, w - 2.0, h - 2.0), radius - 1.0, radius - 1.0)
+        painter.fillPath(track, track_color)
+
+        margin = 3.0
+        thumb_d = h - 2.0 * margin
+        thumb_x = (w - margin - thumb_d) if self.isChecked() else margin
+        thumb_col = QColor(self._thumb_color)
+        if not self.isEnabled():
+            thumb_col.setAlpha(170)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(thumb_col)
+        painter.drawEllipse(QRectF(thumb_x, margin, thumb_d, thumb_d))
+        painter.end()

@@ -127,12 +127,13 @@ class HardwareWorker(QThread):
                 self._emergency_event.clear()
                 self._handle_emergency_off()
 
-            # Priority 2: Queued serialized commands
-            try:
-                cmd, args, kwargs = self._cmd_queue.get_nowait()
-                self._execute_command(cmd, args, kwargs)
-            except queue.Empty:
-                pass
+            # Priority 2: Drain all queued commands immediately so Stop/Toggle never wait behind polling
+            while not self._stop_event.is_set():
+                try:
+                    cmd, args, kwargs = self._cmd_queue.get_nowait()
+                    self._execute_command(cmd, args, kwargs)
+                except queue.Empty:
+                    break
 
             # Priority 3: Continuous measurement polling
             had_data = self._poll_measurements()
@@ -142,8 +143,10 @@ class HardwareWorker(QThread):
             if now - self._last_status_emit >= 0.25:
                 self._emit_status(force=True)
 
-            if not had_data:
-                time.sleep(0.001)  # 1 ms poll avoids overflowing 100 kS/s (400 KB/s) USB CDC buffer
+            if had_data:
+                time.sleep(0.001)  # Yield GIL briefly so GUI clicks & paints stay instant at 100 kS/s
+            else:
+                time.sleep(0.002)  # Avoid busy-waiting while still polling well inside 4 MB RX buffer
 
         logger.info("HardwareWorker thread exiting cleanly")
 

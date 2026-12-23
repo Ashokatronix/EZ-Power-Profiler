@@ -8,8 +8,20 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QCloseEvent, QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QDesktopServices,
+    QGuiApplication,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
+    QPolygonF,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -54,6 +66,7 @@ from gui.widgets import (
     KpiCard,
     SectionCard,
     StatusBadge,
+    ToggleSwitch,
     format_charge,
     format_current,
     format_duration,
@@ -89,8 +102,8 @@ class MainWindow(QMainWindow):
     def __init__(self, settings: AppSettings, force_mock: bool = False) -> None:
         super().__init__()
         self._settings = settings
-        if force_mock:
-            self._settings.use_mock_mode = True
+        # Always launch in real PPK2 mode unless --mock (force_mock=True) is explicitly passed
+        self._settings.use_mock_mode = bool(force_mock)
         self._palette: ThemePalette = get_palette(self._settings.theme)
 
         self._db = BatteryDatabase()
@@ -113,6 +126,8 @@ class MainWindow(QMainWindow):
         self._sim_t_offset_s: float = 0.0
         self._dut_enable_delay_ms: int = 1000
         self._live_capture_enabled: bool = True
+        self._manual_logging_active: bool = False
+        self._last_idle_kpi_update_mono: float = 0.0
         self._syncing_voltage_inputs = False
         self._include_generic_profiles = True
         self._active_entry: Optional[BatteryEntry] = None
@@ -146,16 +161,37 @@ class MainWindow(QMainWindow):
         self._sim_timer.timeout.connect(self._on_sim_tick)
         self._sim_timer.start()
 
-        # Throttled graph refresh timer
+        # Non-overlapping display-synced plot refresh timer (true 60 FPS with QPainter live canvas)
         self._plot_timer = QTimer(self)
-        self._plot_timer.setInterval(100)
+        self._plot_timer.setSingleShot(True)
+        self._plot_fps = self._detect_plot_refresh_fps()
+        self._plot_timer.setInterval(max(16, int(round(1000.0 / self._plot_fps))))
         self._plot_timer.timeout.connect(self._on_plot_refresh_tick)
         self._plot_timer.start()
+        self._append_cmd_log(
+            "SYS",
+            f"Graph refresh synced to display ({self._plot_fps} FPS / {self._plot_timer.interval()} ms)",
+        )
 
         # Pre-trigger timer: lets PPK2 capture settle before energizing DUT on simulation Start
         self._dut_enable_timer = QTimer(self)
+        self._dut_enable_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._dut_enable_timer.setSingleShot(True)
         self._dut_enable_timer.timeout.connect(self._on_auto_enable_dut_power)
+
+        # Debounce timer: auto-applies manual voltage edits smoothly without spamming serial writes
+        self._manual_apply_timer = QTimer(self)
+        self._manual_apply_timer.setSingleShot(True)
+        self._manual_apply_timer.setInterval(120)
+        self._manual_apply_timer.timeout.connect(self._apply_manual_voltage_now)
+
+    def _detect_plot_refresh_fps(self) -> int:
+        """Detect active display refresh rate and clamp to a smooth [30, 60] FPS."""
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        raw_hz = float(screen.refreshRate()) if screen is not None else 60.0
+        if raw_hz < 10.0 or raw_hz > 500.0:
+            raw_hz = 60.0
+        return max(30, min(60, int(round(raw_hz))))
 
     def _create_controller(self, use_mock: bool) -> PowerSupplyController:
         if use_mock:
@@ -317,9 +353,6 @@ class MainWindow(QMainWindow):
         card.add_header_widget(self.hw_conn_badge)
 
         body = card.body_layout
-        self.mock_checkbox = QCheckBox("Mock PPK2 (Simulated Hardware)", card)
-        self.mock_checkbox.setChecked(self._settings.use_mock_mode)
-        body.addWidget(self.mock_checkbox)
 
         form = QFormLayout()
         form.setSpacing(3)
@@ -485,13 +518,12 @@ class MainWindow(QMainWindow):
         row1.setSpacing(5)
         self.start_btn = QPushButton("Start", card)
         self.start_btn.setProperty("role", "success")
-        self.pause_btn = QPushButton("Pause", card)
-        self.pause_btn.setProperty("role", "warning")
-        self.resume_btn = QPushButton("Resume", card)
-        self.resume_btn.setProperty("role", "primary")
+        self.pause_resume_btn = QPushButton("Pause", card)
+        self.pause_resume_btn.setProperty("role", "warning")
+        self.pause_resume_btn.setToolTip("Pause simulation and hold current voltage.")
+        self._pause_resume_role = "warning"
         row1.addWidget(self.start_btn, stretch=1)
-        row1.addWidget(self.pause_btn, stretch=1)
-        row1.addWidget(self.resume_btn, stretch=1)
+        row1.addWidget(self.pause_resume_btn, stretch=1)
         body.addLayout(row1)
 
         row2 = QHBoxLayout()
@@ -553,14 +585,33 @@ class MainWindow(QMainWindow):
         form.addRow("Slider:", self.voltage_slider)
         body.addLayout(form)
 
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(6)
-        self.apply_voltage_btn = QPushButton("Apply Voltage", card)
-        self.apply_voltage_btn.setProperty("role", "primary")
-        self.dut_power_btn = QPushButton("Enable DUT Power", card)
-        btn_row.addWidget(self.apply_voltage_btn, stretch=1)
-        btn_row.addWidget(self.dut_power_btn, stretch=1)
-        body.addLayout(btn_row)
+        self.manual_voltage_hint_lbl = QLabel("Voltage applies automatically while connected.", card)
+        self.manual_voltage_hint_lbl.setProperty("role", "muted")
+        self.manual_voltage_hint_lbl.setStyleSheet("font-size: 9px;")
+        body.addWidget(self.manual_voltage_hint_lbl)
+
+        pwr_row = QHBoxLayout()
+        pwr_row.setContentsMargins(0, 2, 0, 2)
+        pwr_row.setSpacing(6)
+        pwr_lbl = QLabel("Enable power output", card)
+        pwr_lbl.setStyleSheet("font-size: 11px; font-weight: 600;")
+        pwr_lbl.setToolTip("Toggle PPK2 DUT power output (Shortcut: Alt+P). Does not start/stop graph logging.")
+        self.dut_power_switch = ToggleSwitch(card, on_color=self._palette.success, off_color="#475569")
+        self.dut_power_switch.setToolTip("Toggle PPK2 DUT power output (Shortcut: Alt+P).")
+        pwr_row.addWidget(pwr_lbl)
+        pwr_row.addStretch()
+        pwr_row.addWidget(self.dut_power_switch)
+        body.addLayout(pwr_row)
+
+        self.capture_toggle_btn = QPushButton("  Start", card)
+        self.capture_toggle_btn.setCheckable(True)
+        self.capture_toggle_btn.setMinimumHeight(30)
+        self.capture_toggle_btn.setIconSize(QSize(16, 16))
+        self.capture_toggle_btn.setToolTip(
+            "Start or stop live graph recording independently of DUT power output."
+        )
+        body.addWidget(self.capture_toggle_btn)
+        self._style_capture_toggle_btn(False)
         return card
 
     def _build_panel_battery(self, parent: QWidget) -> SectionCard:
@@ -690,7 +741,6 @@ class MainWindow(QMainWindow):
         self.emergency_btn.clicked.connect(self._on_emergency_off)
 
         # Hardware
-        self.mock_checkbox.toggled.connect(self._on_mock_toggled)
         self.refresh_ports_btn.clicked.connect(self._worker.request_scan_ports)
         self.connect_btn.clicked.connect(self._on_connect_clicked)
         self.disconnect_btn.clicked.connect(self._on_disconnect_clicked)
@@ -714,8 +764,7 @@ class MainWindow(QMainWindow):
         )
         self.extrapolate_chk.toggled.connect(self._on_config_value_changed)
         self.start_btn.clicked.connect(self._on_start_clicked)
-        self.pause_btn.clicked.connect(self._on_pause_clicked)
-        self.resume_btn.clicked.connect(self._on_resume_clicked)
+        self.pause_resume_btn.clicked.connect(self._on_pause_resume_clicked)
         self.stop_btn.clicked.connect(self._on_stop_clicked)
         self.restart_btn.clicked.connect(self._on_restart_clicked)
         self.new_session_btn.clicked.connect(self._on_new_session_clicked)
@@ -727,8 +776,8 @@ class MainWindow(QMainWindow):
         self.inc_v_btn.clicked.connect(lambda: self._nudge_voltage(1))
         self.dec_v_btn.clicked.connect(lambda: self._nudge_voltage(-1))
         self.step_mv_spin.valueChanged.connect(self._on_step_changed)
-        self.apply_voltage_btn.clicked.connect(self._on_apply_manual_voltage)
-        self.dut_power_btn.clicked.connect(self._on_toggle_dut_power)
+        self.dut_power_switch.clicked.connect(self._on_dut_power_switch_clicked)
+        self.capture_toggle_btn.toggled.connect(self._on_capture_toggle)
 
         # Graphs & Command Log
         self.src_meter_btn.clicked.connect(lambda: self._select_hw_mode("SOURCE_METER"))
@@ -845,8 +894,12 @@ class MainWindow(QMainWindow):
             )
 
     def _on_plot_refresh_tick(self) -> None:
-        if self._live_capture_enabled:
-            self.plots.refresh()
+        try:
+            if self._live_capture_enabled:
+                self.plots.refresh(respect_pacing=True)
+        finally:
+            # Re-arm AFTER refresh returns so paints can never pile up and freeze the UI
+            self._plot_timer.start(max(16, int(round(1000.0 / self._plot_fps))))
 
     def _on_reset_graphs(self) -> None:
         self.plots.reset_view()
@@ -854,12 +907,95 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Theme
 
+    @staticmethod
+    def _make_transport_icon(kind: str, ring_color: str, fill_color: str, size: int = 16) -> QIcon:
+        pm = QPixmap(size, size)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(ring_color), 1.4)
+        p.setPen(pen)
+        p.setBrush(QColor(ring_color))
+        p.drawEllipse(QRectF(1.0, 1.0, size - 2.0, size - 2.0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(fill_color))
+        if kind == "stop":
+            sq = size * 0.36
+            off = (size - sq) * 0.5
+            p.drawRoundedRect(QRectF(off, off, sq, sq), 1.0, 1.0)
+        else:
+            # Crisp centered right-pointing Play triangle
+            cx = size * 0.52
+            cy = size * 0.5
+            dx = size * 0.19
+            dy = size * 0.22
+            poly = QPolygonF([QPointF(cx - dx * 0.85, cy - dy), QPointF(cx + dx * 1.15, cy), QPointF(cx - dx * 0.85, cy + dy)])
+            p.drawPolygon(poly)
+        p.end()
+        return QIcon(pm)
+
+    def _style_capture_toggle_btn(self, active: bool) -> None:
+        border = self._palette.danger if active else self._palette.border
+        label = "  Stop" if active else "  Start"
+        icon_kind = "stop" if active else "play"
+        ring = self._palette.danger if active else self._palette.text_primary
+        glyph = "#ffffff" if active else self._palette.bg_card
+        self.capture_toggle_btn.setText(label)
+        self.capture_toggle_btn.setIcon(self._make_transport_icon(icon_kind, ring, glyph, 16))
+        self.capture_toggle_btn.setStyleSheet(
+            "QPushButton {"
+            f"  background-color: {self._palette.bg_card}; color: {self._palette.text_primary};"
+            f"  border: 1.5px solid {border}; border-radius: 5px;"
+            "  padding: 4px 12px; font-weight: 700; font-size: 12px;"
+            "}"
+            "QPushButton:disabled {"
+            f"  background-color: {self._palette.bg_window}; color: {self._palette.text_secondary};"
+            f"  border: 1px solid {self._palette.border};"
+            "}"
+        )
+
+    def _on_capture_toggle(self, active: bool) -> None:
+        if active:
+            if not self._last_hw_status.connected or not self._engine.state_machine.can_manual_control:
+                self.capture_toggle_btn.blockSignals(True)
+                self.capture_toggle_btn.setChecked(False)
+                self.capture_toggle_btn.blockSignals(False)
+                self._style_capture_toggle_btn(False)
+                return
+            self._manual_logging_active = True
+            self.plots.clear_live_data()
+            self._live_capture_t0_mono = None
+            self._live_sample_origin_idx = None
+            if not self._live_capture_enabled:
+                self.live_capture_btn.setChecked(True)
+            if self._last_hw_status.voltage_setpoint_mv is None:
+                # Apply current validated voltage so PPK2 streaming starts cleanly
+                self._apply_manual_voltage_now()
+            elif not self._last_hw_status.measuring:
+                self._worker.request_start_measuring()
+            self._style_capture_toggle_btn(True)
+            self._append_cmd_log("SYS", "Data Logger capture STARTED (manual mode)")
+            self.statusBar().showMessage("Capturing live data — click Stop to freeze and inspect.")
+        else:
+            was_active = self._manual_logging_active
+            self._manual_logging_active = False
+            self._style_capture_toggle_btn(False)
+            if was_active:
+                # Always stop the PPK2 USB stream on Stop (never rely on possibly-stale status.measuring)
+                if self._last_hw_status.connected:
+                    self._worker.request_stop_measuring()
+                self._append_cmd_log("SYS", "Data Logger capture STOPPED (graph frozen for inspection)")
+                self.statusBar().showMessage("Capture stopped — graph frozen. Toggle DUT power freely.")
+
     def _apply_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
         self.setStyleSheet(build_stylesheet(palette))
         self.plots.apply_theme(palette)
         self._style_live_capture_btn(self._live_capture_enabled)
         self._style_hw_mode_buttons()
+        off_col = "#475569" if palette.name == "dark" else "#94a3b8"
+        self.dut_power_switch.set_colors(on_color=palette.success, off_color=off_col)
+        self._style_capture_toggle_btn(self._manual_logging_active)
         self.theme_btn.setText("Light Theme" if palette.name == "dark" else "Dark Theme")
 
     def _toggle_theme(self) -> None:
@@ -883,25 +1019,6 @@ class MainWindow(QMainWindow):
             dut_min_mv=int(self.dut_min_spin.value()),
             dut_max_mv=int(self.dut_max_spin.value()),
         )
-
-    def _on_mock_toggled(self, checked: bool) -> None:
-        if self._last_hw_status.connected:
-            QMessageBox.information(
-                self,
-                "Disconnect First",
-                "Disconnect the active device before switching between real PPK2 and Mock mode.",
-            )
-            self.mock_checkbox.blockSignals(True)
-            self.mock_checkbox.setChecked(not checked)
-            self.mock_checkbox.blockSignals(False)
-            return
-        self._settings.use_mock_mode = checked
-        save_settings(self._settings)
-        controller = self._create_controller(checked)
-        self._worker.set_controller(controller)
-        self._update_backend_badge(checked)
-        self._append_cmd_log("SYS", f"Switched backend to {controller.backend_name}")
-        self._worker.request_scan_ports()
 
     def _on_ports_discovered(self, ports: list[SerialPortInfo]) -> None:
         current_text = self.port_combo.currentText()
@@ -976,13 +1093,24 @@ class MainWindow(QMainWindow):
         if connected:
             self._live_capture_t0_mono = None
             self._live_sample_origin_idx = None
+            self._manual_logging_active = False
+            self.capture_toggle_btn.blockSignals(True)
+            self.capture_toggle_btn.setChecked(False)
+            self.capture_toggle_btn.blockSignals(False)
+            self._style_capture_toggle_btn(False)
             self.hw_conn_badge.set_badge("CONNECTED", self._palette.success, "#052e16")
             self.hw_conn_lbl.setText("Connected")
             self._push_engine_config_if_idle()
             self.statusBar().showMessage(
-                "Connected in Source Meter mode. DUT power is OFF — enable explicitly when ready."
+                "Connected in Source Meter mode. DUT power is OFF — click Start to record graphs."
             )
         else:
+            self._manual_apply_timer.stop()
+            self._manual_logging_active = False
+            self.capture_toggle_btn.blockSignals(True)
+            self.capture_toggle_btn.setChecked(False)
+            self.capture_toggle_btn.blockSignals(False)
+            self._style_capture_toggle_btn(False)
             self.hw_conn_badge.set_badge("DISCONNECTED", "#64748b", "#ffffff")
             self.hw_conn_lbl.setText("Disconnected")
             if self._logger.active:
@@ -1051,10 +1179,11 @@ class MainWindow(QMainWindow):
 
         if status.dut_power_on:
             self.power_badge.set_badge("DUT POWER: ON", self._palette.success, "#052e16")
-            self.dut_power_btn.setText("Disable DUT Power")
         else:
             self.power_badge.set_badge("DUT POWER: OFF", "#475569", "#f8fafc")
-            self.dut_power_btn.setText("Enable DUT Power")
+        self.dut_power_switch.blockSignals(True)
+        self.dut_power_switch.setChecked(bool(status.dut_power_on))
+        self.dut_power_switch.blockSignals(False)
 
     # ------------------------------------------------------------------ Battery & Profiles
 
@@ -1266,6 +1395,12 @@ class MainWindow(QMainWindow):
         self._sim_sample_origin_idx = None
         self._sim_t_offset_s = 0.0
         self._dut_enable_timer.stop()
+        self._manual_apply_timer.stop()
+        self._manual_logging_active = False
+        self.capture_toggle_btn.blockSignals(True)
+        self.capture_toggle_btn.setChecked(False)
+        self.capture_toggle_btn.blockSignals(False)
+        self._style_capture_toggle_btn(False)
         self._update_reference_plot()
         self._last_applied_sim_mv = initial_mv
         self._last_voltage_update_mono = time.monotonic()
@@ -1321,6 +1456,12 @@ class MainWindow(QMainWindow):
             self._worker.request_set_dut_power(True)
             self._append_cmd_log("SYS", "Pre-trigger complete — auto-enabling DUT power ON.")
             self.statusBar().showMessage("Simulation RUNNING — DUT power ON.")
+
+    def _on_pause_resume_clicked(self) -> None:
+        if self._engine.state == SimulationState.PAUSED:
+            self._on_resume_clicked()
+        elif self._engine.state == SimulationState.RUNNING:
+            self._on_pause_clicked()
 
     def _on_pause_clicked(self) -> None:
         try:
@@ -1424,9 +1565,16 @@ class MainWindow(QMainWindow):
         self._render_snapshot(snap)
 
     def _on_measurement_received(self, batch: MeasurementBatch) -> None:
-        self._engine.ingest_measurement(batch.mean_current_ua, batch.timestamp_monotonic)
-        snap = self._engine.snapshot()
         state = self._engine.state
+        # Only accumulate session avg / peak / Est. life when a load is actively being profiled
+        # (never let Source Meter DUT-OFF idle floor noise distort Est. life or avg current).
+        should_ingest = (
+            state in (SimulationState.RUNNING, SimulationState.PAUSED)
+            or (self._manual_logging_active and (batch.dut_power_on or self._hw_mode == "AMPERE_METER"))
+        )
+        if should_ingest:
+            self._engine.ingest_measurement(batch.mean_current_ua, batch.timestamp_monotonic)
+        snap = self._engine.snapshot()
 
         if batch.sample_rate_hz > 0:
             self.plots.set_sample_rate(batch.sample_rate_hz)
@@ -1497,7 +1645,7 @@ class MainWindow(QMainWindow):
             # Live KPI current readout continues updating so real hardware draw stays visible.
             return
         else:
-            if self._live_capture_enabled and self._last_hw_status.connected:
+            if self._manual_logging_active and self._live_capture_enabled and self._last_hw_status.connected:
                 t_start_override: Optional[float] = None
                 if batch.sample_start_index is not None and batch.sample_rate_hz > 0:
                     if self._live_sample_origin_idx is None:
@@ -1527,44 +1675,88 @@ class MainWindow(QMainWindow):
                     batch_dt_s=batch_dt_s,
                     t_start_override=t_start_override,
                 )
-            sim_tag = " (SIMULATED)" if batch.is_simulated else ""
-            self.kpi_current.set_value(
-                format_current(
-                    batch.mean_current_ua,
-                    force_unit=self.plots.current_unit if self._live_capture_enabled else None,
-                ),
-                f"Live{sim_tag}",
-                color=self._palette.current_line,
-            )
+            now_kpi = batch.timestamp_monotonic
+            if now_kpi - self._last_idle_kpi_update_mono >= 0.1:
+                self._last_idle_kpi_update_mono = now_kpi
+                sim_tag = " (SIMULATED)" if batch.is_simulated else ""
+                if not batch.dut_power_on and self._hw_mode == "SOURCE_METER":
+                    sub_txt = f"Live (DUT OFF){sim_tag}"
+                    kpi_col = self._palette.text_secondary
+                else:
+                    sub_txt = f"Live{sim_tag}"
+                    kpi_col = self._palette.current_line
+                self.kpi_current.set_value(
+                    format_current(batch.mean_current_ua),
+                    sub_txt,
+                    color=kpi_col,
+                )
 
     def _render_snapshot(self, snap) -> None:
-        # Synchronize KPI units with active graph Y-axis scales (µA/mA and µAh/mAh)
-        sync_units = self._live_capture_enabled or self._engine.state in (
-            SimulationState.RUNNING,
-            SimulationState.PAUSED,
-            SimulationState.COMPLETED,
-        )
-        i_unit = self.plots.current_unit if sync_units else None
-        q_unit = self.plots.charge_unit if sync_units else None
+        # Format each KPI in its own best unit (0.3 µA stays µA, 176 mA stays mA)
+        i_unit = self.plots.current_unit
+        q_unit = self.plots.charge_unit
         self.unit_info_lbl.setText(
             f"Scale: {'mA' if (i_unit == 'mA') else 'µA'} | {'mAh' if (q_unit == 'mAh') else 'µAh'}"
         )
 
+        connected = self._last_hw_status.connected
         if snap.target_voltage_mv is not None:
             self.kpi_voltage.set_value(
                 f"{snap.target_voltage_mv} mV",
                 f"{snap.target_voltage_mv / 1000.0:.3f} V setpoint",
                 color=self._palette.voltage_line,
             )
-        sim_tag = " (SIMULATED)" if snap.is_simulated_hardware else ""
-        self.kpi_current.set_value(
-            format_current(snap.measured_current_ua, force_unit=i_unit),
-            f"Live{sim_tag}",
-            color=self._palette.current_line,
-        )
-        self.kpi_avg_current.set_value(format_current(snap.avg_current_ua, force_unit=i_unit))
-        self.kpi_peak_current.set_value(format_current(snap.peak_current_ua, force_unit=i_unit))
-        self.kpi_consumed.set_value(format_charge(snap.consumed_capacity_mah, force_unit=q_unit))
+        else:
+            default_mv = int(self.manual_mv_spin.value())
+            self.kpi_voltage.set_value(
+                f"{default_mv} mV",
+                "default (not sent)" if connected else "default (offline)",
+                color=self._palette.text_secondary,
+            )
+
+        if not connected and snap.state == SimulationState.DISCONNECTED:
+            self.kpi_current.set_value("-- µA", "offline", color=self._palette.text_secondary)
+            self.kpi_avg_current.set_value("--")
+            self.kpi_peak_current.set_value("--")
+            self.kpi_consumed.set_value("--")
+            life_sub = "Est: -- (offline)"
+        else:
+            sim_tag = " (SIMULATED)" if snap.is_simulated_hardware else ""
+            if snap.state == SimulationState.READY and not self._manual_logging_active:
+                if not self._last_hw_status.dut_power_on and self._hw_mode == "SOURCE_METER":
+                    self.kpi_current.set_value(
+                        format_current(snap.measured_current_ua) if snap.measured_current_ua else "-- µA",
+                        f"Live (DUT OFF){sim_tag}",
+                        color=self._palette.text_secondary,
+                    )
+            else:
+                self.kpi_current.set_value(
+                    format_current(snap.measured_current_ua),
+                    f"Live{sim_tag}",
+                    color=self._palette.current_line,
+                )
+            self.kpi_avg_current.set_value(format_current(snap.avg_current_ua))
+            self.kpi_peak_current.set_value(format_current(snap.peak_current_ua))
+            self.kpi_consumed.set_value(format_charge(snap.consumed_capacity_mah))
+            if (
+                snap.avg_current_ua <= 0.0
+                or (
+                    snap.state == SimulationState.READY
+                    and not self._last_hw_status.dut_power_on
+                    and self._hw_mode == "SOURCE_METER"
+                    and not self._manual_logging_active
+                )
+            ):
+                life_sub = "Est: -- (DUT OFF)" if not self._last_hw_status.dut_power_on and self._hw_mode == "SOURCE_METER" else "Est: --"
+            else:
+                life = estimate_battery_life(snap.effective_capacity_mah, snap.avg_current_ua)
+                life_short = life.format_human().replace(" years", " y").replace(" year", " y").replace(" days", " d").replace(" day", " d")
+                life_sub = f"Est: {life_short}"
+                if snap.target_voltage_mv is not None and snap.avg_current_ua > 0:
+                    power_mw = (snap.target_voltage_mv / 1000.0) * (snap.avg_current_ua / 1000.0)
+                    pwr_txt = f"{power_mw:.2f} mW" if power_mw >= 1.0 else f"{power_mw * 1000.0:.1f} µW"
+                    life_sub += f" | {pwr_txt}"
+
         self.kpi_remaining_cap.set_value(
             f"{snap.remaining_capacity_mah:.2f} mAh",
             f"of {snap.effective_capacity_mah:.0f} mAh eff.",
@@ -1574,11 +1766,6 @@ class MainWindow(QMainWindow):
             format_duration(snap.elapsed_active_s),
             f"Remaining: {rem_txt}",
         )
-        life = estimate_battery_life(snap.effective_capacity_mah, snap.avg_current_ua)
-        life_sub = f"Est. life: {life.format_human()}"
-        if snap.target_voltage_mv is not None and snap.avg_current_ua > 0:
-            power_mw = (snap.target_voltage_mv / 1000.0) * (snap.avg_current_ua / 1000.0)
-            life_sub += f" | {power_mw:.3f} mW"
         self.kpi_soc.set_value(
             f"{snap.soc_percent:.1f} %",
             life_sub,
@@ -1599,6 +1786,7 @@ class MainWindow(QMainWindow):
         lo, hi = self.voltage_slider.minimum(), self.voltage_slider.maximum()
         self.voltage_slider.setValue(max(lo, min(hi, value_mv)))
         self._syncing_voltage_inputs = False
+        self._schedule_manual_voltage_apply()
 
     def _on_manual_v_changed(self, value_v: float) -> None:
         if self._syncing_voltage_inputs:
@@ -1609,6 +1797,7 @@ class MainWindow(QMainWindow):
         lo, hi = self.voltage_slider.minimum(), self.voltage_slider.maximum()
         self.voltage_slider.setValue(max(lo, min(hi, mv)))
         self._syncing_voltage_inputs = False
+        self._schedule_manual_voltage_apply()
 
     def _on_slider_changed(self, value_mv: int) -> None:
         if self._syncing_voltage_inputs:
@@ -1617,6 +1806,11 @@ class MainWindow(QMainWindow):
         self.manual_mv_spin.setValue(value_mv)
         self.manual_v_spin.setValue(value_mv / 1000.0)
         self._syncing_voltage_inputs = False
+        self._schedule_manual_voltage_apply()
+
+    def _schedule_manual_voltage_apply(self) -> None:
+        if self._last_hw_status.connected and self._engine.state_machine.can_manual_control:
+            self._manual_apply_timer.start()
 
     def _on_step_changed(self, step_mv: int) -> None:
         self._settings.manual_step_mv = int(step_mv)
@@ -1629,38 +1823,51 @@ class MainWindow(QMainWindow):
         new_mv = max(PPK2_MIN_VOLTAGE_MV, min(PPK2_MAX_VOLTAGE_MV, new_mv))
         self.manual_mv_spin.setValue(new_mv)
 
-    def _on_apply_manual_voltage(self) -> None:
-        if not self._engine.state_machine.can_manual_control:
-            QMessageBox.warning(
-                self,
-                "Blocked",
-                "Stop the active simulation before applying manual voltage changes.",
-            )
+    def _apply_manual_voltage_now(self) -> None:
+        if not self._last_hw_status.connected or not self._engine.state_machine.can_manual_control:
             return
         mv = int(self.manual_mv_spin.value())
         try:
             validated = self._current_limits().validate(mv)
         except VoltageValidationError as exc:
-            self._append_cmd_log("ERR", str(exc))
-            QMessageBox.critical(self, "Unsafe Voltage Rejected", str(exc))
+            self.manual_mv_spin.setStyleSheet(f"border: 1.5px solid {self._palette.danger};")
+            self.manual_voltage_hint_lbl.setText(str(exc))
+            self._append_cmd_log("ERR", f"Unsafe Voltage Rejected: {exc}")
+            self.statusBar().showMessage(f"Unsafe Voltage Rejected: {exc}")
             return
+        self.manual_mv_spin.setStyleSheet("")
+        self.manual_voltage_hint_lbl.setText(f"Auto-applied: {validated} mV ({validated / 1000.0:.3f} V)")
         self._settings.default_manual_voltage_mv = validated
         save_settings(self._settings)
         self._worker.request_set_voltage(validated)
-        self.statusBar().showMessage(f"Requested manual voltage setpoint: {validated} mV")
+        self.statusBar().showMessage(f"Applied voltage setpoint: {validated} mV (graphs stay stopped until Start)")
+
+    def _on_dut_power_switch_clicked(self, target: bool) -> None:
+        if not self._last_hw_status.connected:
+            self.dut_power_switch.blockSignals(True)
+            self.dut_power_switch.setChecked(False)
+            self.dut_power_switch.blockSignals(False)
+            return
+        if target and self._last_hw_status.voltage_setpoint_mv is None:
+            # Auto-validate & apply current voltage first if valid, otherwise reject safely
+            mv = int(self.manual_mv_spin.value())
+            try:
+                validated = self._current_limits().validate(mv)
+            except VoltageValidationError as exc:
+                self.dut_power_switch.blockSignals(True)
+                self.dut_power_switch.setChecked(False)
+                self.dut_power_switch.blockSignals(False)
+                self._append_cmd_log("ERR", f"Unsafe Voltage Rejected: {exc}")
+                QMessageBox.warning(self, "Unsafe Voltage Rejected", str(exc))
+                return
+            self._worker.request_set_voltage(validated)
+        self._worker.request_set_dut_power(bool(target))
 
     def _on_toggle_dut_power(self) -> None:
         if not self._last_hw_status.connected:
             return
         target = not self._last_hw_status.dut_power_on
-        if target and self._last_hw_status.voltage_setpoint_mv is None:
-            QMessageBox.warning(
-                self,
-                "Set Voltage First",
-                "Apply a validated voltage setpoint before enabling DUT power.",
-            )
-            return
-        self._worker.request_set_dut_power(target)
+        self._on_dut_power_switch_clicked(target)
 
     # ------------------------------------------------------------------ State gating
 
@@ -1685,7 +1892,6 @@ class MainWindow(QMainWindow):
         is_manual = self._current_mode() == SimulationMode.MANUAL
         self.connect_btn.setEnabled(not connected)
         self.disconnect_btn.setEnabled(connected)
-        self.mock_checkbox.setEnabled(not connected)
         self.port_combo.setEnabled(not connected)
         self.refresh_ports_btn.setEnabled(not connected)
 
@@ -1710,8 +1916,21 @@ class MainWindow(QMainWindow):
         self.start_btn.setText(
             "Start New" if st in (SimulationState.COMPLETED, SimulationState.STOPPED) else "Start"
         )
-        self.pause_btn.setEnabled(fsm.can_pause)
-        self.resume_btn.setEnabled(fsm.can_resume)
+        if fsm.can_resume:
+            target_role = "primary"
+            self.pause_resume_btn.setText("Resume")
+            self.pause_resume_btn.setToolTip("Resume simulation from paused position.")
+            self.pause_resume_btn.setEnabled(True)
+        else:
+            target_role = "warning"
+            self.pause_resume_btn.setText("Pause")
+            self.pause_resume_btn.setToolTip("Pause simulation and hold current voltage.")
+            self.pause_resume_btn.setEnabled(fsm.can_pause)
+        if target_role != self._pause_resume_role:
+            self._pause_resume_role = target_role
+            self.pause_resume_btn.setProperty("role", target_role)
+            self.pause_resume_btn.style().unpolish(self.pause_resume_btn)
+            self.pause_resume_btn.style().polish(self.pause_resume_btn)
         self.stop_btn.setEnabled(fsm.can_stop)
         self.restart_btn.setEnabled(fsm.can_restart and not is_manual)
         self.new_session_btn.setEnabled(
@@ -1720,13 +1939,13 @@ class MainWindow(QMainWindow):
 
         # Manual controls blocked during active automatic simulation
         allow_manual = connected and fsm.can_manual_control
-        self.apply_voltage_btn.setEnabled(allow_manual)
         self.manual_mv_spin.setEnabled(not fsm.is_active)
         self.manual_v_spin.setEnabled(not fsm.is_active)
         self.voltage_slider.setEnabled(not fsm.is_active)
         self.inc_v_btn.setEnabled(not fsm.is_active)
         self.dec_v_btn.setEnabled(not fsm.is_active)
-        self.dut_power_btn.setEnabled(connected)
+        self.dut_power_switch.setEnabled(connected)
+        self.capture_toggle_btn.setEnabled(allow_manual)
 
         # Emergency off ALWAYS accessible
         self.emergency_btn.setEnabled(True)

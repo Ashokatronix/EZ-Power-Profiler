@@ -139,6 +139,37 @@ class PPK2Controller(PowerSupplyController):
         results.sort(key=lambda info: (not info.is_ppk2, info.port))
         return results
 
+    @staticmethod
+    def _drain_serial_input(ser: serial.Serial, max_wait_s: float = 0.4) -> None:
+        """Drain any lingering binary stream bytes left in the PPK2 USB CDC FIFO."""
+        if ser is None:
+            return
+        try:
+            ser.reset_input_buffer()
+        except Exception:
+            pass
+        deadline = time.monotonic() + max_wait_s
+        quiet_since: Optional[float] = None
+        while time.monotonic() < deadline:
+            try:
+                waiting = ser.in_waiting
+            except Exception:
+                break
+            if waiting > 0:
+                try:
+                    ser.read(min(waiting, 65536))
+                except Exception:
+                    break
+                quiet_since = None
+                time.sleep(0.005)
+            else:
+                now = time.monotonic()
+                if quiet_since is None:
+                    quiet_since = now
+                elif now - quiet_since >= 0.03:
+                    break
+                time.sleep(0.005)
+
     def connect(self, port: str, voltage_limits: VoltageLimits | None = None) -> None:
         self._ensure_api_available()
         if not port:
@@ -157,6 +188,7 @@ class PPK2Controller(PowerSupplyController):
         if os.name != "nt":
             serial_kwargs["exclusive"] = True
 
+        device: Optional[PPK2_API] = None  # type: ignore[valid-type]
         try:
             device = PPK2_API(port, **serial_kwargs)
             # Enlarge OS serial RX buffer so 100 kS/s (400 KB/s) USB CDC never drops bytes during GUI repaints
@@ -165,19 +197,61 @@ class PPK2Controller(PowerSupplyController):
                     device.ser.set_buffer_size(rx_size=self.SERIAL_RX_BUFFER_BYTES, tx_size=65536)
                 except Exception as buf_exc:
                     logger.debug("Could not enlarge serial buffer: %s", buf_exc)
-            time.sleep(0.05)
-            # Clear stale bytes left over from an abnormal previous shutdown
-            if device.ser and device.ser.in_waiting:
-                device.ser.read(device.ser.in_waiting)
-            modifiers_ok = device.get_modifiers()
+
+            # Stop any lingering 100 kS/s binary stream left by a previous session/crash
+            # BEFORE requesting ASCII calibration metadata (prevents UTF-8 0x82 decode errors).
+            try:
+                device.stop_measuring()
+            except Exception:
+                pass
+            try:
+                device.toggle_DUT_power("OFF")
+            except Exception:
+                pass
+            self._drain_serial_input(device.ser, max_wait_s=0.4)
+
+            modifiers_ok = False
+            last_mod_exc: Optional[Exception] = None
+            for attempt in range(1, 4):
+                try:
+                    modifiers_ok = bool(device.get_modifiers())
+                    last_mod_exc = None
+                    break
+                except UnicodeDecodeError as exc:
+                    last_mod_exc = exc
+                    logger.warning(
+                        "PPK2 get_modifiers() hit leftover binary byte on %s (attempt %d/3): %s — flushing",
+                        port,
+                        attempt,
+                        exc,
+                    )
+                    try:
+                        device.stop_measuring()
+                    except Exception:
+                        pass
+                    self._drain_serial_input(device.ser, max_wait_s=0.4)
+                    time.sleep(0.05)
+            if last_mod_exc is not None:
+                raise last_mod_exc
             if not modifiers_ok:
                 logger.warning("PPK2 metadata modifiers were not parsed on %s (continuing carefully).", port)
+
             # SAFETY: Explicitly ensure DUT power is OFF upon connection
             device.toggle_DUT_power("OFF")
         except serial.SerialException as exc:
+            if device is not None and getattr(device, "ser", None) is not None:
+                try:
+                    device.ser.close()
+                except Exception:
+                    pass
             self._last_error = f"Could not open PPK2 on {port}: {exc}"
             raise HardwareError(self._last_error) from exc
         except Exception as exc:
+            if device is not None and getattr(device, "ser", None) is not None:
+                try:
+                    device.ser.close()
+                except Exception:
+                    pass
             self._last_error = f"Failed initializing PPK2 on {port}: {exc}"
             raise HardwareError(self._last_error) from exc
 
@@ -492,6 +566,11 @@ class PPK2Controller(PowerSupplyController):
         try:
             in_waiting = self._ppk2.ser.in_waiting if self._ppk2.ser is not None else 0
             if in_waiting < 4:
+                return None
+            # Coalesce into ~20–25 ms batches (~8,000 bytes = 2,000 samples) so Qt signals
+            # stay ~40–50 Hz instead of flooding the GUI event queue ahead of mouse clicks.
+            elapsed = time.monotonic() - self._last_read_mono
+            if in_waiting < 8000 and elapsed < 0.025:
                 return None
             # Drain up to 64 KB (16,384 samples = 164 ms) per read so thread stays ultra-responsive
             to_read = min(in_waiting, 65536)

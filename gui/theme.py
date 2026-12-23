@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from config.settings import RESOURCE_ROOT
+
 
 @dataclass(frozen=True)
 class ThemePalette:
@@ -88,6 +90,8 @@ def get_palette(theme_name: str) -> ThemePalette:
 
 def build_stylesheet(palette: ThemePalette) -> str:
     """Return a clean cross-platform QSS stylesheet with zero clipped backgrounds."""
+    chevron_file = "chevron_down_light.svg" if palette.name == "light" else "chevron_down_dark.svg"
+    chevron_path = (RESOURCE_ROOT / "gui" / "assets" / chevron_file).as_posix()
     return f"""
     QMainWindow, QDialog {{
         background-color: {palette.bg_window};
@@ -186,12 +190,28 @@ def build_stylesheet(palette: ThemePalette) -> str:
         color: {palette.text_primary};
         min-height: 19px;
     }}
+    QComboBox {{
+        padding-right: 22px;
+    }}
     QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QLineEdit:focus, QTextEdit:focus {{
         border-color: {palette.accent};
     }}
     QComboBox::drop-down {{
-        border: none;
-        width: 18px;
+        subcontrol-origin: padding;
+        subcontrol-position: top right;
+        width: 20px;
+        border-left: 1px solid {palette.border};
+        border-top-right-radius: 4px;
+        border-bottom-right-radius: 4px;
+        background-color: {palette.bg_card};
+    }}
+    QComboBox::drop-down:hover {{
+        background-color: {palette.bg_header};
+    }}
+    QComboBox::down-arrow {{
+        image: url("{chevron_path}");
+        width: 11px;
+        height: 11px;
     }}
     QComboBox QAbstractItemView {{
         background-color: {palette.bg_panel};
