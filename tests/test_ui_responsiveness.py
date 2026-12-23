@@ -352,3 +352,100 @@ def test_visible_window_switches_ma_to_ua_and_formats_readings_independently(qt_
     assert plots._sel_max_lbl.text().endswith("µA")
     assert plots._win_max_lbl.text().endswith("mA")
     plots.close()
+
+
+def test_restart_manual_capture_resets_follow_live_and_sample_counter(qt_app, monkeypatch, tmp_path: Path):
+    """Stop -> Start again must always restart streaming, re-enable follow_live, and handle counter reset."""
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: QMessageBox.StandardButton.Ok)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *a, **k: QMessageBox.StandardButton.Ok)
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: QMessageBox.StandardButton.Ok)
+
+    from hardware.base import MeasurementBatch
+
+    win = MainWindow(AppSettings(theme="dark"), force_mock=True)
+    win._logger._sessions_dir = tmp_path / "sessions"
+    try:
+        _wait_until(qt_app, lambda: win.port_combo.count() > 0, desc="port scan")
+        win.connect_btn.click()
+        _wait_until(qt_app, lambda: win._engine.state == SimulationState.READY, desc="READY")
+
+        # 1. Start capture, enable DUT power, simulate user panning away (_follow_live=False)
+        win.capture_toggle_btn.click()
+        _wait_until(qt_app, lambda: len(win.plots._wf_t) > 0, desc="first capture points")
+        win.dut_power_switch.click()
+        _wait_until(qt_app, lambda: win._last_hw_status.dut_power_on is True, desc="DUT ON")
+        win.plots._follow_live = False
+
+        # 2. Stop capture, then IMMEDIATELY restart capture (even while status.measuring may still be True)
+        win.capture_toggle_btn.click()
+        assert win._manual_logging_active is False
+        win.capture_toggle_btn.click()
+        assert win._manual_logging_active is True
+        assert win.plots._follow_live is True
+        assert "Stop" in win.capture_toggle_btn.text()
+
+        # 3. Simulate stale high sample_start_index tail followed by fresh counter reset at 0
+        now_m = time.monotonic()
+        stale_batch = MeasurementBatch(
+            timestamp_monotonic=now_m,
+            wall_time_iso="2026-12-23T00:00:00+00:00",
+            samples_ua=(10.0, 10.0),
+            mean_current_ua=10.0,
+            min_current_ua=10.0,
+            max_current_ua=10.0,
+            sample_count=2,
+            voltage_setpoint_mv=3300,
+            dut_power_on=True,
+            is_simulated=True,
+            sample_rate_hz=100_000.0,
+            samples_ua_np=np.array([10.0, 10.0], dtype=np.float64),
+            digital_samples_np=np.zeros(2, dtype=np.uint8),
+            sample_start_index=500_000,
+        )
+        win._on_measurement_received(stale_batch)
+        assert win._live_sample_origin_idx == 500_000
+
+        fresh_batch_1 = MeasurementBatch(
+            timestamp_monotonic=now_m + 0.01,
+            wall_time_iso="2026-12-23T00:00:00+00:00",
+            samples_ua=(1500.0, 1600.0),
+            mean_current_ua=1550.0,
+            min_current_ua=1500.0,
+            max_current_ua=1600.0,
+            sample_count=1000,
+            voltage_setpoint_mv=3300,
+            dut_power_on=True,
+            is_simulated=True,
+            sample_rate_hz=100_000.0,
+            samples_ua_np=np.full(1000, 1550.0, dtype=np.float64),
+            digital_samples_np=np.zeros(1000, dtype=np.uint8),
+            sample_start_index=0,
+        )
+        fresh_batch_2 = MeasurementBatch(
+            timestamp_monotonic=now_m + 0.02,
+            wall_time_iso="2026-12-23T00:00:00+00:00",
+            samples_ua=(1550.0, 1650.0),
+            mean_current_ua=1600.0,
+            min_current_ua=1550.0,
+            max_current_ua=1650.0,
+            sample_count=1000,
+            voltage_setpoint_mv=3300,
+            dut_power_on=True,
+            is_simulated=True,
+            sample_rate_hz=100_000.0,
+            samples_ua_np=np.full(1000, 1600.0, dtype=np.float64),
+            digital_samples_np=np.zeros(1000, dtype=np.uint8),
+            sample_start_index=1000,
+        )
+        win._on_measurement_received(fresh_batch_1)
+        win._on_measurement_received(fresh_batch_2)
+        win.plots.refresh(force=True)
+
+        assert win._live_sample_origin_idx == 0
+        wf_t = win.plots._wf_t.view()
+        assert wf_t.size > 0
+        assert float(wf_t[-1]) > float(wf_t[0])
+        assert float(wf_t[-1]) >= 0.019
+    finally:
+        win.close()
+        _pump(qt_app, 0.05)

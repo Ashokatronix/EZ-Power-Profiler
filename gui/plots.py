@@ -1023,6 +1023,8 @@ class TelemetryPlotsWidget(QWidget):
         self._last_x_range_drawn = (0.0, 0.0)
         self._last_y_range_drawn = (0.0, 0.0)
         self._next_allowed_refresh_mono = 0.0
+        self._follow_live = True
+        self._style_window_buttons()
         self._stats_t.clear()
         self._stats_i_mean.clear()
         self._stats_i_max.clear()

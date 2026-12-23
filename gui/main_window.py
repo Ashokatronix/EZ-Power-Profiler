@@ -971,7 +971,9 @@ class MainWindow(QMainWindow):
             if self._last_hw_status.voltage_setpoint_mv is None:
                 # Apply current validated voltage so PPK2 streaming starts cleanly
                 self._apply_manual_voltage_now()
-            elif not self._last_hw_status.measuring:
+            else:
+                # Always queue START_MEASURING unconditionally so a rapid Stop -> Start
+                # cannot skip restarting due to a stale status.measuring == True snapshot.
                 self._worker.request_start_measuring()
             self._style_capture_toggle_btn(True)
             self._append_cmd_log("SYS", "Data Logger capture STARTED (manual mode)")
@@ -1593,7 +1595,10 @@ class MainWindow(QMainWindow):
             if self._live_capture_enabled:
                 t_start_override: Optional[float] = None
                 if batch.sample_start_index is not None and batch.sample_rate_hz > 0:
-                    if self._sim_sample_origin_idx is None:
+                    if (
+                        self._sim_sample_origin_idx is None
+                        or batch.sample_start_index < self._sim_sample_origin_idx
+                    ):
                         self._sim_sample_origin_idx = batch.sample_start_index
                     t_start_override = self._sim_t_offset_s + max(
                         0.0, (batch.sample_start_index - self._sim_sample_origin_idx) / batch.sample_rate_hz
@@ -1649,6 +1654,11 @@ class MainWindow(QMainWindow):
                 t_start_override: Optional[float] = None
                 if batch.sample_start_index is not None and batch.sample_rate_hz > 0:
                     if self._live_sample_origin_idx is None:
+                        self._live_sample_origin_idx = batch.sample_start_index
+                    elif batch.sample_start_index < self._live_sample_origin_idx:
+                        # Hardware crystal sample counter reset after a fresh START_MEASURING:
+                        # discard any stale tail sample from the previous run and restart from t=0.
+                        self.plots.clear_live_data()
                         self._live_sample_origin_idx = batch.sample_start_index
                     t_start_override = max(
                         0.0, (batch.sample_start_index - self._live_sample_origin_idx) / batch.sample_rate_hz
