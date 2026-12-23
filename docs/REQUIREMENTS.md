@@ -19,7 +19,7 @@ Status Legend: **IMPL** = Implemented & verified | **PARTIAL** = Partially imple
 | `REQ-HW-005` | SHOULD | Operate in **Ampere Meter Mode** (inline current measurement with external DUT supply 0.8–5.0 V). | nRF PP v4.4.1 | **IMPL** |
 | `REQ-HW-006` | MUST | Detect unexpected USB disconnection and serial errors, stop active simulation safely, and update UI state. | PPK2 / Safety | **IMPL** |
 | `REQ-HW-007` | SHOULD | Capture and display **8 digital logic channels (D0–D7)** synchronized with current samples for firmware event correlation. | nRF PP v4.4.1 | **IMPL** |
-| `REQ-HW-008` | SHOULD | Support high-rate raw sample capture (up to PPK2 **100 kS/s**) with ring-buffer streaming and downsampled GUI display. | nRF PP v4.4.1 | **PARTIAL** |
+| `REQ-HW-008` | SHOULD | Support high-rate raw sample capture (PPK2 **100 kS/s**) with vectorized NumPy decoding, 4 MB RX buffer, crystal sample-count timing, and 60 FPS `QPainter` display. | nRF PP v4.4.1 | **IMPL** |
 | `REQ-HW-009` | COULD | Support **analog (rising/falling edge) and digital triggers** with configurable **pre-trigger offset**. | nRF PP v4.3–4.4.1 | **GAP** |
 | `REQ-HW-010` | COULD | Read/display PPK2 hardware calibration modifiers (`R`, `GS`, `GI`, `O`, `S`, `I`, `UG`, `HW`) and firmware info. | nRF PP v4.4.1 | **PARTIAL** |
 
@@ -61,10 +61,10 @@ Status Legend: **IMPL** = Implemented & verified | **PARTIAL** = Partially imple
 |---|---|---|---|
 | `REQ-SIM-001` | MUST | Implement **Time-Based Discharge** mode scaling any discharge curve to presets (**1 min**, 5 min, 15 min, 30 min, 1 h, 6 h, 24 h) or custom duration using monotonic elapsed time. | **IMPL** |
 | `REQ-SIM-002` | MUST | Implement **Capacity-Based Simulation** integrating measured current `Q_used = ∫ I(mA) dt(h)` on actual timestamps to derive remaining SOC and voltage, stopping at cutoff. | **IMPL** |
-| `REQ-SIM-003` | MUST | Implement **Manual Voltage Control** with synchronized mV/V inputs, slider, `+/-` step buttons, configurable step size, Apply Voltage, and DUT power toggle. | **IMPL** |
+| `REQ-SIM-003` | MUST | Implement **Manual Voltage Control** (default `3300 mV`) with synchronized mV/V inputs, slider, `+/-` step buttons, debounced auto-apply (no Apply button), `Enable power output` toggle switch, and decoupled `Start`/`Stop` recording button. | **IMPL** |
 | `REQ-SIM-004` | MUST | Implement explicit state machine: `DISCONNECTED`, `IDLE`, `READY`, `RUNNING`, `PAUSED`, `COMPLETED`, `STOPPED`, `ERROR` with guarded transitions. | **IMPL** |
-| `REQ-SIM-005` | MUST | **Pause** freezes active elapsed time, holds voltage, excludes paused time from duration, continues CSV logging, and avoids stacking duplicate X-axis points. | **IMPL** |
-| `REQ-SIM-006` | MUST | **Resume** continues seamlessly from the paused position without resetting curves or counters. | **IMPL** |
+| `REQ-SIM-005` | MUST | **Pause** (single **Pause / Resume** toggle button) freezes active elapsed time, holds voltage, excludes paused time from duration, continues CSV logging, and avoids stacking duplicate X-axis points. | **IMPL** |
+| `REQ-SIM-006` | MUST | **Resume** (same toggle button) continues seamlessly from the paused position without resetting curves or counters. | **IMPL** |
 | `REQ-SIM-007` | MUST | **Stop / Completed / Error** preserves graphs and summary stats (`avg`, `peak`, `consumed`) without overwriting them with idle data; unlocks settings for **New Session**, **Start New**, or **Restart**. | **IMPL** |
 | `REQ-SIM-008` | MUST | Prevent changing battery/profile or applying manual voltage while automatic simulation is active (`RUNNING` / `PAUSED`). | **IMPL** |
 | `REQ-SIM-009` | COULD | Support validated **dynamic internal resistance** model `V_terminal = V_OCV(SOC) - I_load * R_int(SOC, T)` with pulse recovery & temperature scaling (like Otii Battery Toolbox) once PPK2 latency is validated. | **PARTIAL** |
@@ -77,8 +77,8 @@ Status Legend: **IMPL** = Implemented & verified | **PARTIAL** = Partially imple
 | ID | Priority | Requirement | Status |
 |---|---|---|---|
 | `REQ-UI-001` | MUST | Provide clean Light and Dark themes with no clipped headers or stray top-level windows. | **IMPL** |
-| `REQ-UI-002` | MUST | Display all 4 synchronized PyQtGraph plots (Voltage vs Time with ref curve & marker, Current vs Time, SOC vs Time, Consumed Capacity vs Time) with **Reset / Fit Graphs**. | **IMPL** |
-| `REQ-UI-003` | MUST | Auto-scale current graph & KPIs between **`µA`** (≤ 1 mA) and **`mA`** (> 1 mA), and charge between **`µAh`** (< 1 mAh) and **`mAh`** (≥ 1 mAh). | **IMPL** |
+| `REQ-UI-002` | MUST | Provide two-tab workspace: **60 FPS immediate-mode `QPainter` Data Logger** (`Current`, `D0–D7`, `Overview` minimap, `Screenshot`) and full-run **Discharge Curves** (Voltage w/ ref curve & marker, SOC, Capacity) with **Reset / Fit Graphs**. | **IMPL** |
+| `REQ-UI-003` | MUST | Auto-scale current Y-axis to the visible window peak (floor pinned at `0` when non-negative), switching **`µA ↔ mA`** automatically; format KPI / `WIN` / `SEL` readings independently and charge between **`µAh`** and **`mAh`**. | **IMPL** |
 | `REQ-UI-004` | MUST | Provide **Live Capture: ON/OFF** toggle to stream live waveforms in Manual/READY mode or freeze graphs for inspection while logging continues. | **IMPL** |
 | `REQ-UI-005` | MUST | Provide live **PPK2 Command Log** displaying timestamped `-> TX`, `<- RX`, `!! ERR`, and `** SYS` commands (e.g., `SET_SOURCE_VOLTAGE 3.000 V (3000 mV)`). | **IMPL** |
 | `REQ-UI-006` | SHOULD | Provide **drag-to-select time window** on current graph computing region-specific `I_avg`, `I_min`, `I_max`, duration, charge (`µAh`/`mAh`), and energy (`mWh`/`J`). *(nRF PP v4.4.1)* | **IMPL** |
@@ -105,3 +105,14 @@ Status Legend: **IMPL** = Implemented & verified | **PARTIAL** = Partially imple
 |---|---|---|---|
 | `REQ-SIMTEST-001` | MUST | Provide `MockPPK2Controller` simulating BLE sleep/advertising bursts, voltage commands, power toggle, and fault injection (disconnect & command rejection). | **IMPL** |
 | `REQ-SIMTEST-002` | MUST | Clearly label all synthetic readings as `SIMULATED` / `MOCK (SIMULATED)` in GUI badges, KPIs, and saved session metadata. | **IMPL** |
+
+---
+
+## 8. Headless Backend Automation & MCP (`REQ-AUTO`)
+
+| ID | Priority | Requirement | Status |
+|---|---|---|---|
+| `REQ-AUTO-001` | MUST | Provide a shared, Qt-free backend service (`automation/service.py`) reusing existing hardware, simulation, battery, and storage modules with zero `PySide6` imports. | **IMPL** |
+| `REQ-AUTO-002` | MUST | Provide headless JSON CLI (`cli.py`) with strict stdout JSON, deterministic exit codes (`0`/`1`/`2`/`3`), `pretrigger_s` warmup discard, streaming CSV/`.npz`/summary export, and signal cancellation. | **IMPL** |
+| `REQ-AUTO-003` | SHOULD | Provide stdlib-only `stdio` MCP server (`mcp_server.py`, JSON-RPC 2.0) exposing 9 `ppk2_*` tools with notification compliance, `300 s` safety caps, and clean EOF shutdown. | **IMPL** |
+| `REQ-AUTO-004` | MUST | Preserve all safety interlocks in automation: real hardware default, explicit `power_on`, `mode="ampere"` + `power_on=True` rejection, strict voltage limits, exclusive COM lock, and DUT OFF in `finally`. | **IMPL** |

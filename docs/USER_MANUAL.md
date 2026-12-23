@@ -1,25 +1,27 @@
-# Coin Cell Battery Simulator — User Manual & Functional Flow
+# EZ Power Profiler (Coin Cell Battery Simulator) — User Manual & Functional Flow
 
 **Version:** 1.0.0  
 **Hardware:** Nordic Semiconductor Power Profiler Kit II (PPK2) via `IRNAS/ppk2-api-python` (`ppk2-api 0.9.2`)  
 **Platforms:** Windows & Linux (Python 3.11+)
 
 > **Safety & Accuracy Reminders**
-> - **DUT power is strictly `OFF`** on application launch and immediately after connecting. Power is only energized when you explicitly click **Enable DUT Power**.
+> - **DUT power is strictly `OFF`** on application launch and immediately after connecting.
+> - In **Manual mode**, power is energized only when you flip the **Enable power output** slider switch (or press `Alt+P`). It is decoupled from the **Start / Stop** graph recording button.
+> - In **automated simulations**, clicking **Start** applies the validated initial voltage and waits through a **`1.0 s` pre-trigger baseline** before auto-enabling DUT power in Source Meter mode. **Stop / Completed / Emergency Off / Disconnect** disable DUT power.
 > - The commanded PPK2 **voltage setpoint** is not automatically equal to actual DUT terminal voltage (lead resistance, decoupling, and load regulation apply).
 > - **No manufacturer-specific discharge curves are fabricated.** Entries without imported/verified curves display *"Verified discharge profile unavailable."* Bundled curves are clearly labeled **`[ILLUSTRATIVE]`** and are intended only for software testing and demonstration.
-> - In **Mock mode** (`--mock`), all measurements are synthetic BLE IoT load waveforms labeled **`MOCK (SIMULATED)`**.
+> - **Real hardware by default:** The GUI always launches in **`REAL PPK2`** mode (no mock checkbox in the UI). Use `--mock` for synthetic BLE IoT load waveforms labeled **`MOCK (SIMULATED)`**.
 
 ---
 
 ## 1. Launching the Application
 
 ```powershell
+# Windows — Real Nordic PPK2 mode (default)
+.\.venv\Scripts\python.exe main.py
+
 # Windows — Mock mode (no PPK2 hardware required)
 .\.venv\Scripts\python.exe main.py --mock
-
-# Windows — Real Nordic PPK2 mode
-.\.venv\Scripts\python.exe main.py
 
 # Optional flags: --theme dark|light   --log-level DEBUG|INFO|WARNING|ERROR
 ```
@@ -30,16 +32,20 @@ python3 main.py --mock
 python3 main.py
 ```
 
+For headless scripting, CI/CD, and AI coding-tool integration (`cli.py` and `mcp_server.py`), see [AUTOMATION_API.md](AUTOMATION_API.md).
+
 On launch, a single window opens with:
 - Top bar badges: Backend (`REAL PPK2` or `MOCK (SIMULATED)`), State (`DISCONNECTED`), Power (`DUT POWER: OFF`), Theme toggle, **Saved Sessions**, **Export CSV / JSON**, and the always-accessible red **EMERGENCY POWER OFF** button.
 - Left rail (ordered by frequency of use):
-  1. **1. Hardware Connection**
-  2. **2. Simulation Controls**
-  3. **3. Manual Voltage Control**
-  4. **4. Selected Battery & Curve** (compact summary + **Select / View Curve…** popup)
+  1. **1. Hardware** (Port selector with dropdown chevron + **Scan**, DUT voltage limits, **Source Meter / Ampere Meter** mode toggle, **Connect / Disconnect**)
+  2. **2. Simulation** (Mode, Duration, SOC/Cap, V/Log intervals, **Start**, single **Pause / Resume** toggle, **Stop**, **Restart**, **New Session**)
+  3. **3. Manual Voltage** (default **`3300 mV`**, synchronized mV / V / Slider / `-` `+` step controls with debounced auto-apply, **Enable power output** slider switch, decoupled **Start / Stop** live recording button with vector Play/Stop icon)
+  4. **4. Battery & Curve** (compact summary + **Select…** popup)
 - Right pane:
-  - **5. Live Measurements** (8 KPI cards + progress bar)
-  - **6. Real-Time Graphs** (`Live Capture: ON/OFF`, auto-scale indicator, **Reset / Fit Graphs**)
+  - **5. Live Measurements** (8 KPI cards + progress bar; `CURRENT` shows `-- µA (offline)` before connecting and `Live (DUT OFF)` in Source Meter mode when output is off; `SOC / LIFE` shows `Est: -- (offline)` / `Est: -- (DUT OFF)` so idle floor noise never skews battery life)
+  - **6. Real-Time Graphs** (`Live Capture: ON/OFF`, auto-scale indicator, **Reset / Fit Graphs**) with two tabs:
+    - **DATA LOGGER** — **60 FPS immediate-mode `QPainter`** workspace (`LiveCurrentCanvas` current chart + `LiveLogicStrip` `D0–D7` + `LiveOverviewStrip` full-capture minimap with draggable/resizable gray viewport box and click-to-jump, **Shift+Drag** region selection, `WIN` vs `SEL` stats, `100ms`–`All` presets, `Lock Y`, `Relative`/`Absolute` timestamps, `Minimap` & `D:` toggles, fixed-width rate readout, and PNG **Screenshot** export)
+    - **DISCHARGE CURVES** — PyQtGraph full-run history (`t = 0` to live cursor) for Voltage Setpoint (with reference curve & live marker), SOC %, and Accumulated Capacity
   - **PPK2 Command Log** (resizable console showing exact `-> TX`, `<- RX`, `!! ERR`, and `** SYS` lines)
 
 ---
@@ -54,7 +60,7 @@ stateDiagram-v2
     DISCONNECTED --> IDLE : Connect (no curve)
     DISCONNECTED --> READY : Connect (curve or Manual mode)
     IDLE --> READY : Select profile / Manual mode
-    READY --> RUNNING : Start
+    READY --> RUNNING : Start (1.0 s pre-trigger, then DUT ON in Source mode)
     RUNNING --> PAUSED : Pause
     PAUSED --> RUNNING : Resume
     RUNNING --> COMPLETED : Duration elapsed or cutoff reached
@@ -75,174 +81,136 @@ stateDiagram-v2
 
 ```mermaid
 flowchart TD
-    A["Launch App (DUT POWER: OFF)"] --> B{"Mock or Real PPK2?"}
-    B -->|Mock| C["Select MOCK://PPK2-SIM"]
-    B -->|Real| D["Scan & select PPK2 serial port"]
-    C --> E["Verify DUT Min/Max limits (800–5000 mV)"]
-    D --> E
-    E --> F["Click Connect -> CONNECTED / READY (DUT still OFF)"]
-    F --> G{"Choose Operating Mode"}
-    G -->|Manual Voltage Control| H["Set mV/V or Slider -> Apply Voltage -> Enable DUT Power"]
-    H --> I["Monitor live current on graphs (Live Capture: ON)"]
-    G -->|Time-Based Discharge| J["Open 'Select / View Curve...' -> pick battery & profile"]
-    G -->|Capacity-Based Simulation| J
-    J --> K["Set Duration / Start SOC / Effective Cap"]
-    K --> L["Enable DUT Power (explicit safety step)"]
-    L --> M["Click Start -> RUNNING (CSV logging starts)"]
-    M --> N{"During Run"}
-    N -->|Pause| O["PAUSED: timer & graph X-axis frozen, voltage held, CSV continues"]
-    O -->|Resume| M
-    N -->|Stop / Emergency Off| P["STOPPED: DUT OFF, graphs & KPI stats frozen"]
-    N -->|Duration / Cutoff| Q["COMPLETED: DUT OFF, graphs & KPI stats frozen"]
-    P --> R{"Next Action"}
-    Q --> R
-    R -->|Adjust settings & re-run| S["Click 'New Session' -> READY (clears graphs)"]
-    R -->|Quick re-run with edits| T["Edit settings -> click 'Start New'"]
-    R -->|Re-run identical config| U["Click 'Restart'"]
-    S --> M
-    T --> M
-    U --> M
+    A["Launch App (REAL PPK2, DUT POWER: OFF, Default 3300 mV)"] --> B["Scan & select PPK2 serial port (or launch with --mock)"]
+    B --> C["Verify DUT Min/Max limits (default 1800–3600 mV; HW 800–5000 mV)"]
+    C --> D["Click Connect -> CONNECTED / READY (DUT still OFF)"]
+    D --> E{"Choose Operating Mode"}
+    E -->|Manual Voltage Control| F["Adjust mV/V/Slider (auto-applies) -> Flip Enable power output (Alt+P)"]
+    F --> G["Click Start (vector Play) to record graphs; Stop freezes view"]
+    E -->|Time-Based Discharge| H["Open 'Select…' -> pick battery & profile"]
+    E -->|Capacity-Based Simulation| H
+    H --> I["Set Duration / Start SOC / Effective Cap"]
+    I --> J["Click Start -> RUNNING (1.0 s baseline -> DUT ON in Source mode)"]
+    J --> K{"During Run"}
+    K -->|Pause| L["PAUSED: timer & graph X-axis frozen, button becomes Resume, voltage held"]
+    L -->|Resume| J
+    K -->|Stop / Emergency Off| M["STOPPED: DUT OFF, graphs & KPI stats frozen"]
+    K -->|Duration / Cutoff| N["COMPLETED: DUT OFF, graphs & KPI stats frozen"]
+    M --> O{"Next Action"}
+    N --> O
+    O -->|Adjust settings & re-run| P["Click 'New Session' -> READY (clears graphs)"]
+    O -->|Quick re-run with edits| Q["Edit settings -> click 'Start New'"]
+    O -->|Re-run identical config| R["Click 'Restart'"]
+    P --> J
+    Q --> J
+    R --> J
 ```
 
 ---
 
 ## 3. Graph & Statistics Behavior by State
 
-This rule prevents finished session charts from ever being overwritten by idle noise:
-
-| State | Real-Time Graphs | Live Current KPI | Avg / Peak / Consumed KPIs | CSV Session Log |
+| State | Real-Time Graphs | Live Current KPI | Avg / Peak / Consumed / Est. Life KPIs | CSV Session Log |
 |---|---|---|---|---|
-| `DISCONNECTED` | No data | `--` | Frozen | Closed |
-| `IDLE` / `READY` | Streams live from `t = 0` when **Live Capture: ON** | Live | Live manual preview | Closed |
-| `RUNNING` | Appends simulation points when **Live Capture: ON** | Live | Accumulating | Writing |
+| `DISCONNECTED` | Empty | `-- µA` (`offline`) | `--` / `Est: -- (offline)` | Closed |
+| `IDLE` / `READY` (DUT OFF, Source) | Streams only when **Start** recording is active | `Live (DUT OFF)` noise floor | Not polluted by idle noise (`Est: -- (DUT OFF)`) | Closed |
+| `IDLE` / `READY` (recording w/ load) | Streams live from `t = 0` at 60 FPS | Live | Accumulating | Closed |
+| `RUNNING` | Appends `100.0 kS/s` peak-envelope batches | Live | Accumulating | Writing |
 | `PAUSED` | X-axis frozen (no vertical scratch lines stacked) | Live | Held (paused time excluded) | Continues logging |
 | `STOPPED` | **Frozen & preserved** | Live hardware draw | **Frozen at stop values** | Flushed & closed |
 | `COMPLETED` | **Frozen & preserved** | Live hardware draw | **Frozen at final values** | Flushed & closed |
 | `ERROR` | **Frozen & preserved** | Live / `--` | **Frozen at error point** | Flushed & closed |
 
-**Live Capture Toggle (`6. Real-Time Graphs` header):**
-- **`Live Capture: ON` (green):** Streams live PPK2 points onto graphs during `IDLE`/`READY` (e.g., Manual mode) and `RUNNING`.
-- **`Live Capture: OFF` (gray):** Freezes graph rendering so you can zoom, pan, and inspect current spikes while hardware acquisition and CSV logging continue uninterrupted.
-
-**Auto-Scaling Units & Reset:**
-- Current plot and current KPIs automatically switch between **`µA`** (peak ≤ 1 mA) and **`mA`** (peak > 1 mA).
-- Consumed charge plot and KPI automatically switch between **`µAh`** (< 1 mAh) and **`mAh`** (≥ 1 mAh).
-- Underlying CSV logs always store full precision in `µA` and `mAh`.
-- Click **Reset / Fit Graphs** anytime to auto-fit all four plots back to full view.
+**Data Logger Controls (`6. Real-Time Graphs` → `DATA LOGGER`):**
+- **60 FPS Immediate-Mode `QPainter` Rendering:** Current chart, `D0–D7` logic strip, and overview minimap render without PyQtGraph scene-graph overhead.
+- **Pan / Zoom / Selection:** Left-drag pans X only (time); mouse wheel zooms X anchored at the cursor; **Shift+Drag** creates a selection window (drag left/right edges to resize); **Overview minimap** gray box drags/resizes the viewport and clicks outside jump directly.
+- **Visible-Window Auto-Scale & Units:** Y-axis auto-scales to the peak inside the visible X window (floor pinned at `0` when all readings are non-negative) and switches **`µA ↔ mA`** automatically. Individual **KPI / `WIN` / `SEL`** readings format independently in their best unit (e.g., `0.3 µA`, `398.0 µA`, `176.076 mA`).
+- **Toolbar:** `Lock Y`, `Relative`/`Absolute` (`HH:MM:SS`), fixed-width monospace `Rate:` (`100.0 kS/s`), presets (`100ms`, `1s`, `5s`, `10s`, `30s`, `1min`, `All`), `Minimap`, `Screenshot` (PNG), `D:` digital master toggle + `0–7` channel pills.
+- **Live Capture Toggle:** Green `Live Capture: ON` streams live updates; `OFF` freezes the viewport for inspection while acquisition and logging continue.
 
 ---
 
 ## 4. Step-by-Step Workflows
 
-### 4.1 Coin-Cell Time-Based Discharge Simulation Flow (Mode A)
+### 4.1 Time-Based Discharge Simulation (Mode A)
 
-Use this mode for **accelerated voltage-profile tests** (for example, testing BLE firmware brownout behavior across a 1000-hour CR2032 curve compressed into `1 minute`, `5 minutes`, or `30 minutes`).
+Use this mode for **accelerated voltage-profile tests** (e.g., compressing a CR2032 discharge curve into `1 minute`, `5 minutes`, or `30 minutes`).
 
-1. **Connect hardware:** In Panel 1, check **Use Mock PPK2** (for testing) or scan and pick your `[PPK2]` serial port. Confirm **DUT Limits** (default `1800–3600 mV`, hard hardware bounds `800–5000 mV`). Click **Connect**. Wait for the green **`CONNECTED`** badge.
-2. **Select battery & curve:** In Panel 4, click **Select / View Curve…** to open the selector popup:
-   - Choose **Manufacturer** and **Model** (e.g., `Panasonic` → `CR2032`).
-   - Check/uncheck **Include generic illustrative curves**.
-   - Hover over any entry in **Profile** to view the **`When to use:`** recommendation, curve type, units, load, temperature, verification status, and notes.
-   - Visually inspect the curve on the right-hand plot, then click **Use Selected Battery**.
-3. **Configure simulation:** In Panel 2:
-   - Set **Mode** to **`Time-Based Discharge`**.
-   - Choose a **Duration** preset (`1 minute`, `5 minutes`, `15 minutes`, `30 minutes`, `1 hour`, `6 hours`, `24 hours`) or enter an exact duration in seconds.
-   - Optionally set starting **SOC %** (`1–100%`) and **V / Log Int.** (voltage update interval & CSV logging interval).
-4. **Energize DUT (explicit safety step):** In Panel 3, click **Apply Voltage** (optional pre-check) and **Enable DUT Power** so `DUT POWER: ON` turns green. *(If you click Start with DUT power OFF, the app logs a clear reminder in the Command Log and status bar.)*
-5. **Run:** Click **Start**. The reference curve overlays as a dashed line, and the live setpoint marker advances monotonically.
-6. **Pause / Resume (optional):**
-   - Click **Pause** to freeze elapsed time, hold the current voltage, keep measuring current, and avoid stacking points on the graph. Paused time is excluded from simulation duration.
-   - Click **Resume** to continue seamlessly from the paused position.
-7. **Finish or Stop:**
-   - Wait for **`COMPLETED`** or click **Stop** (or **EMERGENCY POWER OFF** anytime). DUT power turns **OFF** by default, and the graphs/stats freeze for inspection.
-8. **Update & Start Another Session:**
-   - Click **New Session** to clear graphs/counters and return to **`READY`**, adjust settings/battery, and click **Start**.
-   - Or adjust settings directly while `STOPPED`/`COMPLETED` and click **Start New** (or **Restart** to re-run immediately).
+1. **Connect hardware:** Scan and pick your `[PPK2]` serial port (or launch with `--mock`). Confirm **DUT Limits** (default `1800–3600 mV`, hard hardware bounds `800–5000 mV`). Click **Connect**.
+2. **Select battery & curve:** Click **Select…** in Panel 4, pick **Manufacturer** and **Model** (e.g., `Panasonic` → `CR2032`), inspect the curve and tooltip (`When to use:`), and click **Use Selected Battery**.
+3. **Configure simulation:** Set **Mode** to **`Time-Based Discharge`**, choose a **Duration** preset (`1 minute`–`24 hours`) or exact seconds, and set starting **SOC %** and **V / Log Int.**
+4. **Run:** Click **Start**. In Source Meter mode, the app applies the initial voltage, captures a **`1.0 s` pre-trigger baseline**, and then auto-enables DUT power ON.
+5. **Pause / Resume (optional):** Click **Pause** (button switches to blue **Resume**) to freeze active elapsed time, hold voltage, and avoid stacking X-axis points. Click **Resume** (switches back to amber **Pause**) to continue monotonically.
+6. **Finish or Stop:** Wait for **`COMPLETED`** or click **Stop** / **EMERGENCY POWER OFF**. DUT power turns **OFF** automatically and graphs/stats freeze for inspection.
+7. **Start Another Session:** Click **New Session** to clear graphs and return to **`READY`**, edit directly and click **Start New**, or click **Restart**.
 
 > *Note:* Time-Based mode is an accelerated voltage-profile test, **not** a prediction of real coin-cell lifetime.
 
 ---
 
-### 4.2 Capacity-Based Simulation Flow (Mode B)
+### 4.2 Capacity-Based Simulation (Mode B)
 
-Use this mode to estimate voltage from **real measured current consumption**:
+Estimates voltage from **real measured current consumption**:
 - $Q_{\text{used}}\ (\text{mAh}) = \int I(\text{mA}) \, dt(\text{hours})$ (trapezoidal integration on monotonic timestamps)
 - $\text{SOC}\ (\%) = \text{SOC}_{\text{initial}} - 100 \times \dfrac{Q_{\text{used}}}{C_{\text{effective}}}$
 
-1. Connect and select a battery & curve (hover tooltip recommends **`soc_vs_voltage`** or **`capacity_vs_voltage`** curves for this mode).
-2. In Panel 2, set **Mode** to **`Capacity-Based Simulation`**.
-3. Set **Effective Cap.** (clearly distinguished from datasheet nominal capacity) and starting **SOC %**.
-4. Enable **DUT Power** explicitly and click **Start**.
-5. The simulation runs until the configured cutoff voltage or `0%` SOC is reached (`COMPLETED`), turning DUT power OFF automatically.
-
-> *Note:* Capacity-Based simulation is an approximation unless load-dependent internal resistance ($V_{\text{terminal}} = V_{\text{OCV}} - I \cdot R_{\text{int}}$) and temperature effects are modeled and validated.
+1. Connect and select a battery & curve (`soc_vs_voltage` or `capacity_vs_voltage` recommended).
+2. Set **Mode** to **`Capacity-Based Simulation`**, set **Effective Cap.** and starting **SOC %**.
+3. Click **Start** (applies voltage, captures `1.0 s` pre-trigger baseline, enables DUT power in Source Meter mode).
+4. Runs until cutoff voltage or `0%` SOC is reached (`COMPLETED`), turning DUT power OFF automatically.
 
 ---
 
-### 4.3 Manual Voltage Control & Live Capture Flow (Mode C)
+### 4.3 Manual Voltage Control & Live Capture (Mode C)
 
-Use this mode for bench power supply testing, quick current profiling, and brownout spot-checks:
-
-1. Connect hardware (Panel 1). Confirm **`CONNECTED`** and **`DUT POWER: OFF`**.
-2. Set **Mode** to **`Manual Voltage Control`** (automatic simulation updates are disabled).
-3. Set voltage in **mV**, **V**, the **Slider**, or **`-` / `+`** buttons with your chosen **step size**.
-4. Click **Apply Voltage** — the command is validated strictly against PPK2 (`800–5000 mV`) and DUT limits without silent clamping. Check the **PPK2 Command Log** for:
-   ```text
-   -> SET_SOURCE_VOLTAGE 3.000 V (3000 mV)
-   <- OK voltage setpoint = 3.000 V (3000 mV)
-   ```
-5. Click **Enable DUT Power**.
-6. With **`Live Capture: ON`**, live current, voltage setpoint, and charge stream immediately onto the 4 graphs. Toggle **`Live Capture: OFF`** whenever you want to freeze and inspect a spike.
+1. Connect hardware (DUT power starts **OFF**).
+2. Set voltage in **mV**, **V**, the **Slider**, or **`-` / `+`** step buttons (default **`3300 mV`**). Values **auto-apply** with a short debounce while connected—unsafe values show an inline error and are **never** silently clamped.
+3. Flip the **Enable power output** slider switch (or press `Alt+P`). Graphs do **not** start recording automatically.
+4. Click the **Start** capture button (crisp vector Play icon) to begin streaming at 60 FPS; click **Stop** anytime to freeze the waveform while optionally keeping DUT power ON. Clicking **Stop** also sends `STOP_MEASURING` cleanly to the PPK2.
 
 ---
 
 ### 4.4 Importing, Editing & Comparing Custom Profiles
 
-1. Click **Select / View Curve…** → **Import CSV / JSON…** (or **Manage / Compare** from Panel 4).
+1. Click **Select…** → **Import CSV / JSON…** (or **Manage / Compare** from Panel 4).
 2. Malformed files, missing/non-numeric values, duplicate or non-monotonic X values, and unsupported units are strictly rejected.
 3. Original raw data points are preserved separately from normalized NumPy interpolation arrays.
-4. Extrapolation beyond a profile's verified range is **blocked by default** unless you explicitly check **Allow extrapolation beyond profile bounds**.
-5. In **Manage / Compare**, check two or more profiles and click **Compare Checked Curves** to overlay them.
+4. Extrapolation beyond a profile's verified range is **blocked by default** unless you check **Allow extrapolation beyond profile bounds**.
 
 See [PROFILE_FORMAT.md](PROFILE_FORMAT.md) for the exact CSV and JSON schema.
 
 ---
 
-### 4.5 Saved Sessions & Data Export
+### 4.5 Saved Sessions, Recovery & Data Export
 
-- Every simulation creates a unique session directory under `data/sessions/<session_id>/` containing:
-  - `measurements.csv` (streaming writer with bounded memory buffer)
-  - `session.json` (full config, battery/profile metadata, summary stats, and event timeline)
-- Click **Saved Sessions** in the top bar to browse, inspect metadata/events, replay all 4 recorded graphs, and export CSV or JSON bundles.
-- Use **Export CSV** / **Export JSON** in the top bar to export the most recent session directly.
+- Every simulation creates `data/sessions/<session_id>/` containing `measurements.csv` and `session.json`.
+- Unclosed sessions from unexpected shutdowns are automatically detected and recovered (`final_state: "RECOVERED"`).
+- Click **Saved Sessions** to browse, inspect metadata/events, reload waveforms into the Data Logger + Overview minimap + Discharge Curves, and export CSV/JSON bundles.
 
 ---
 
 ### 4.6 PPK2 Command Log & Emergency Power Off
 
-- The **PPK2 Command Log** at the bottom-right shows timestamped hardware traffic:
-  - `->` **TX** command sent (e.g., `SCAN_PORTS`, `CONNECT`, `USE_SOURCE_METER`, `SET_SOURCE_VOLTAGE`, `TOGGLE_DUT_POWER`, `START_MEASURING`, `EMERGENCY_POWER_OFF`)
-  - `<-` **RX** confirmation/response
-  - `!!` **ERR** validation rejection or communication/USB failure
-  - `**` **SYS** lifecycle events and safety reminders (e.g., DUT power OFF reminder)
-- Click **Clear** to clear the log display (application log files in `data/logs/` continue recording).
-- **EMERGENCY POWER OFF** (red top-right button) stays accessible in every mode and state. It drains pending voltage commands, issues immediate stop + DUT power-off, and freezes the current graph for post-mortem inspection.
+- Shows timestamped `-> TX`, `<- RX`, `!! ERR`, and `** SYS` hardware traffic.
+- **EMERGENCY POWER OFF** (red top-right button) cancels any pending pre-trigger timer, drains queued voltage commands, immediately disables DUT power, and freezes graphs for inspection.
 
 ---
 
 ## 5. Verified Test Coverage Matrix
 
-All software flows documented in this manual are verified automatically via `pytest` (**33 passing tests**):
+Verified via `powershell -ExecutionPolicy Bypass -File .\scripts\run_release_gate.ps1` (**95 passing tests**, 0 failed, 0 warnings):
 
 | Area | Test Module | Verified Behaviors |
 |---|---|---|
-| Cold launch & UI safety | `tests/test_gui_flows.py` | Single top-level window, `MOCK (SIMULATED)` badge, `DUT POWER: OFF`, `DISCONNECTED` |
-| Manual mode & Live Capture | `tests/test_gui_flows.py` | Connect → `CONNECTED`/`READY`, apply 3000 mV, DUT power ON, Command Log TX/RX, Live Capture ON/OFF/ON |
-| Time-Based lifecycle & graph preservation | `tests/test_gui_flows.py` | Battery dialog toggle & tooltips, `1 minute` preset, `Pause` (no X-axis stacking), monotonic `Resume`, `Stop` preserves graph & avg current, `New Session` reset, `Emergency Power Off`, Saved Sessions replay |
-| Voltage safety & auto-scaling | `tests/test_gui_flows.py` | Rejects out-of-DUT-range voltage, `µA`→`mA` at 1 mA, `µAh`→`mAh` at 1 mAh, Reset/Fit Graphs |
+| Cold launch & UI flows | `tests/test_gui_flows.py` | Single window, `DUT POWER: OFF`, auto-apply voltage, decoupled `Start`/`Stop`, `1.0 s` pre-trigger, single `Pause`/`Resume` toggle, monotonic resume, post-Stop freeze |
+| Release regression | `tests/test_release_regression.py` | Real PPK2 default (even with stale `use_mock_mode: true`), no mock checkbox, pre-trigger cancel safety, capacity simulation export/reload, 50k decoder throughput & PNG screenshot |
+| 7-gate matrix & 200k soak | `tests/test_release_gate_matrix.py` | Package imports, release files, CLI `--help`, corrupt `settings.json` recovery, FPS `[30, 60]` clamp, corrupt session dir, hw mode switch, select/zoom/reset, 200k-sample soak |
+| UI responsiveness & PPK2 RX | `tests/test_ui_responsiveness.py` | Stale binary stream flush + `0x82` retry, read coalescing, `KpiCard` caching, `:disabled` styling, `1080p` 50k dense noise responsiveness, visible-window `mA ↔ µA` switching |
+| Headless CLI backend | `tests/test_cli_backend.py` | Zero-`PySide6` imports, every CLI subcommand in `--mock` mode, JSON error exit codes `0/2/3`, ampere+power_on rejection, `pretrigger_s` warmup & cancel cleanup, session slicing, profile validation |
+| `stdio` MCP server | `tests/test_mcp_server.py` | Real-pipe JSON-RPC 2.0 lifecycle, silent notifications, all 9 tools, `300 s` caps, `-32601` / `-32700` errors, clean EOF exit with zero stray stdout |
 | Hardware validation & mocks | `tests/test_hardware_validation.py` | 800–5000 mV bounds, DUT bounds, non-int/bool rejection, no auto-power-on, fault/disconnect injection |
-| Battery database & profiles | `tests/test_battery_profiles.py` | 10 manufacturers, zero fabricated curves, interpolation, no silent extrapolation, CSV/JSON roundtrip, malformed rejection |
+| Battery database & profiles | `tests/test_battery_profiles.py`, `tests/test_requirements_traceability.py` | 10 manufacturers, zero fabricated curves, interpolation, no silent extrapolation, CSV/JSON roundtrip, malformed rejection |
 | Simulation math & state machine | `tests/test_simulation_engine.py`, `tests/test_state_machine.py` | Pause-excluded monotonic timing, trapezoidal capacity integration, cutoff stop, locked controls, valid/invalid transitions |
-| Session logging & export | `tests/test_session_storage.py` | Unique session ID, all required columns, interval throttling, CSV/JSON export & reload |
+| Session logging & gap features | `tests/test_session_storage.py`, `tests/test_gap_features.py` | Unique ID, schema, throttling, crash recovery, Ampere mode, `R_int` model, battery life estimator, `Alt+P`, `QPainter` Data Logger overview & peak-envelope chronological order |
 
-Before connecting a production DUT to physical hardware, also complete the bench checklist in [HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md).
+For physical Nordic PPK2 bench verification (including live `COM10` CLI/MCP results), see [HARDWARE_VALIDATION.md](HARDWARE_VALIDATION.md).

@@ -44,11 +44,17 @@ Have an idea for a new feature or UI improvement? [Open a Feature Request](https
    ```bash
    git checkout -b fix/short-description
    ```
-4. **Make focused, well-scoped changes** and run the automated test suite:
+4. **Make focused, well-scoped changes** and run the automated test suite / release gate:
+   ```powershell
+   # Windows single-command release gate (compileall + pytest + performance benchmark + hygiene)
+   powershell -ExecutionPolicy Bypass -File .\scripts\run_release_gate.ps1
+   ```
    ```bash
-   pytest -v
+   # Linux / macOS
+   QT_QPA_PLATFORM=offscreen pytest -v
    ```
    - All hardware-dependent tests should work cleanly in **Mock mode** (`QT_QPA_PLATFORM=offscreen`).
+   - Keep `automation/`, `cli.py`, and `mcp_server.py` strictly free of `PySide6` / Qt imports and heavy external dependencies.
    - Do **not** auto-enable DUT power on startup or connect, and do **not** bypass voltage limit validation.
    - Do **not** fabricate manufacturer-specific battery discharge curves — see [docs/PROFILE_FORMAT.md](docs/PROFILE_FORMAT.md).
 5. **Commit and push** your branch, then open a **Pull Request** describing:

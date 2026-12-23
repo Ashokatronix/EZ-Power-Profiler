@@ -19,7 +19,7 @@ Write-Host "`n=== [1/4] Bytecode & Syntax Check (Intake) ===" -ForegroundColor C
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "compileall: PASS" -ForegroundColor Green
 
-Write-Host "`n=== [2/4] Full Automated Test Suite (82 tests, all warnings visible) ===" -ForegroundColor Cyan
+Write-Host "`n=== [2/4] Full Automated Test Suite (all warnings visible) ===" -ForegroundColor Cyan
 $env:QT_QPA_PLATFORM = "offscreen"
 & $python -m pytest -v -W default
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
