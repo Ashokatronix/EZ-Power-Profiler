@@ -1,4 +1,2 @@
-# Replace YOUR_BMC_USERNAME with your real Buy Me a Coffee username to enable GitHub's "Sponsor" button.
-# Learn more: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-managing-repository-features/about-sponsors-buttons-in-your-repository
-buy_me_a_coffee: YOUR_BMC_USERNAME
-# github: Ashokatronix
+# Enables GitHub's "Sponsor" button linking to Buy Me a Coffee.
+buy_me_a_coffee: ashokatronix

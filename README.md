@@ -178,9 +178,9 @@ Contributions from the community are very welcome — bug fixes, UI improvements
 
 If **EZ Power Profiler** saved you time on the bench, consider supporting ongoing development:
 
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support%20Development-yellow?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/YOUR_BMC_USERNAME)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-Support%20Development-yellow?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/ashokatronix)
 
-*(Maintainer note: replace `YOUR_BMC_USERNAME` here and in `.github/FUNDING.yml` with your actual Buy Me a Coffee username before publishing the release.)*
+Support [Ashok Kumar Kumawat](https://buymeacoffee.com/ashokatronix) on Buy Me a Coffee.
 
 ---
 
