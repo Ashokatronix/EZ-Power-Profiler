@@ -128,6 +128,7 @@ class MainWindow(QMainWindow):
         self._live_capture_enabled: bool = True
         self._manual_logging_active: bool = False
         self._last_idle_kpi_update_mono: float = 0.0
+        self._last_live_current_ua: Optional[float] = None
         self._syncing_voltage_inputs = False
         self._include_generic_profiles = True
         self._active_entry: Optional[BatteryEntry] = None
@@ -1109,6 +1110,7 @@ class MainWindow(QMainWindow):
         else:
             self._manual_apply_timer.stop()
             self._manual_logging_active = False
+            self._last_live_current_ua = None
             self.capture_toggle_btn.blockSignals(True)
             self.capture_toggle_btn.setChecked(False)
             self.capture_toggle_btn.blockSignals(False)
@@ -1685,6 +1687,7 @@ class MainWindow(QMainWindow):
                     batch_dt_s=batch_dt_s,
                     t_start_override=t_start_override,
                 )
+            self._last_live_current_ua = float(batch.mean_current_ua)
             now_kpi = batch.timestamp_monotonic
             if now_kpi - self._last_idle_kpi_update_mono >= 0.1:
                 self._last_idle_kpi_update_mono = now_kpi
@@ -1732,12 +1735,24 @@ class MainWindow(QMainWindow):
             life_sub = "Est: -- (offline)"
         else:
             sim_tag = " (SIMULATED)" if snap.is_simulated_hardware else ""
-            if snap.state == SimulationState.READY and not self._manual_logging_active:
-                if not self._last_hw_status.dut_power_on and self._hw_mode == "SOURCE_METER":
+            if snap.state == SimulationState.READY:
+                dut_off_source = (not self._last_hw_status.dut_power_on) and (self._hw_mode == "SOURCE_METER")
+                live_val = (
+                    self._last_live_current_ua
+                    if self._last_live_current_ua is not None
+                    else snap.measured_current_ua
+                )
+                if dut_off_source:
                     self.kpi_current.set_value(
-                        format_current(snap.measured_current_ua) if snap.measured_current_ua else "-- µA",
+                        format_current(live_val) if self._last_live_current_ua is not None else "-- µA",
                         f"Live (DUT OFF){sim_tag}",
                         color=self._palette.text_secondary,
+                    )
+                else:
+                    self.kpi_current.set_value(
+                        format_current(live_val),
+                        f"Live{sim_tag}",
+                        color=self._palette.current_line,
                     )
             else:
                 self.kpi_current.set_value(

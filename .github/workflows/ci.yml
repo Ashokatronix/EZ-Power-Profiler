@@ -50,18 +50,27 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
       - name: Build standalone executable
-        run: pyinstaller CoinCellSimulator.spec
-      - name: Package release archive (Windows)
+        run: pyinstaller EZ-Power-Profiler.spec
+      - name: Package release archive & checksum (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path dist/CoinCellBatterySimulator.exe -DestinationPath EZ-Power-Profiler-${{ github.ref_name }}-windows.zip
-      - name: Package release archive (Linux)
+        run: |
+          $archive = "EZ-Power-Profiler-${{ github.ref_name }}-windows.zip"
+          Compress-Archive -Path dist/EZ-Power-Profiler.exe -DestinationPath $archive
+          $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLower()
+          "$hash  $archive" | Out-File -FilePath "$archive.sha256" -Encoding ascii
+      - name: Package release archive & checksum (Linux)
         if: runner.os == 'Linux'
         run: |
-          tar -czf EZ-Power-Profiler-${{ github.ref_name }}-linux.tar.gz -C dist CoinCellBatterySimulator
+          ARCHIVE="EZ-Power-Profiler-${{ github.ref_name }}-linux.tar.gz"
+          tar -czf "$ARCHIVE" -C dist EZ-Power-Profiler
+          sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
       - name: Upload release assets
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
           files: |
             EZ-Power-Profiler-${{ github.ref_name }}-*.zip
             EZ-Power-Profiler-${{ github.ref_name }}-*.tar.gz
+            EZ-Power-Profiler-${{ github.ref_name }}-*.sha256

@@ -449,3 +449,72 @@ def test_restart_manual_capture_resets_follow_live_and_sample_counter(qt_app, mo
     finally:
         win.close()
         _pump(qt_app, 0.05)
+
+
+def test_kpi_current_does_not_flicker_stale_value_when_dut_off_during_capture(qt_app, monkeypatch, tmp_path: Path):
+    """Turning DUT OFF while manual capture is active must show live DUT-OFF floor without reverting to old 755 uA."""
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: QMessageBox.StandardButton.Ok)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *a, **k: QMessageBox.StandardButton.Ok)
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: QMessageBox.StandardButton.Ok)
+
+    from hardware.base import MeasurementBatch
+
+    win = MainWindow(AppSettings(theme="dark"), force_mock=True)
+    win._logger._sessions_dir = tmp_path / "sessions"
+    try:
+        _wait_until(qt_app, lambda: win.port_combo.count() > 0, desc="port scan")
+        win.connect_btn.click()
+        _wait_until(qt_app, lambda: win._engine.state == SimulationState.READY, desc="READY")
+        win.capture_toggle_btn.click()
+        assert win._manual_logging_active is True
+
+        # Active DUT ON batch -> engine stores 755.0 uA
+        now_m = time.monotonic()
+        win._last_hw_status.dut_power_on = True
+        on_batch = MeasurementBatch(
+            timestamp_monotonic=now_m,
+            wall_time_iso="2026-12-25T00:00:00+00:00",
+            samples_ua=(755.0, 755.0),
+            mean_current_ua=755.0,
+            min_current_ua=755.0,
+            max_current_ua=755.0,
+            sample_count=2,
+            voltage_setpoint_mv=3300,
+            dut_power_on=True,
+            is_simulated=True,
+            sample_rate_hz=100_000.0,
+            samples_ua_np=np.array([755.0, 755.0], dtype=np.float64),
+            digital_samples_np=np.zeros(2, dtype=np.uint8),
+            sample_start_index=0,
+        )
+        win._on_measurement_received(on_batch)
+
+        # Now turn DUT OFF while capture stays active; receive 0.3 uA floor batch
+        win._last_hw_status.dut_power_on = False
+        off_batch = MeasurementBatch(
+            timestamp_monotonic=now_m + 0.2,
+            wall_time_iso="2026-12-25T00:00:00+00:00",
+            samples_ua=(0.3, 0.3),
+            mean_current_ua=0.3,
+            min_current_ua=0.3,
+            max_current_ua=0.3,
+            sample_count=2,
+            voltage_setpoint_mv=3300,
+            dut_power_on=False,
+            is_simulated=True,
+            sample_rate_hz=100_000.0,
+            samples_ua_np=np.array([0.3, 0.3], dtype=np.float64),
+            digital_samples_np=np.zeros(2, dtype=np.uint8),
+            sample_start_index=2,
+        )
+        win._on_measurement_received(off_batch)
+        assert win.kpi_current._last_value == "0.3 µA"
+        assert "DUT OFF" in win.kpi_current._last_subtitle
+
+        # Periodic _sim_timer -> _render_snapshot MUST NOT revert KPI back to stale 755.0 uA!
+        win._render_snapshot(win._engine.snapshot())
+        assert win.kpi_current._last_value == "0.3 µA"
+        assert "DUT OFF" in win.kpi_current._last_subtitle
+    finally:
+        win.close()
+        _pump(qt_app, 0.05)

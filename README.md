@@ -38,7 +38,7 @@ EZ-Power-Profiler/
 ├── mcp_server.py                # Stdlib-only stdio MCP server (JSON-RPC 2.0, 9 tools)
 ├── pyproject.toml               # Project metadata & pytest config
 ├── requirements.txt             # Dependencies
-├── CoinCellSimulator.spec       # PyInstaller packaging spec (bundles profiles & gui/assets)
+├── EZ-Power-Profiler.spec       # PyInstaller packaging spec (bundles profiles & gui/assets)
 ├── automation/                  # Shared Qt-free backend service layer for CLI & MCP
 ├── config/                      # App constants, PPK2 limits, persistent settings (default 3300 mV)
 ├── hardware/                    # Abstract controller, PPK2Controller, MockPPK2Controller, QThread worker
@@ -117,11 +117,15 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run_release_gate.ps1
 pytest -v
 ```
 
+### Pre-Built Downloads (GitHub Releases)
+
+Download the latest standalone Windows (`.zip`) or Linux (`.tar.gz`) executable (no Python required) from [GitHub Releases](https://github.com/Ashokatronix/EZ-Power-Profiler/releases).
+
 ### Packaging with PyInstaller (Windows & Linux)
 
 ```bash
 pip install pyinstaller
-pyinstaller CoinCellSimulator.spec
+pyinstaller EZ-Power-Profiler.spec
 ```
 
 The standalone executable will be generated in `dist/`.

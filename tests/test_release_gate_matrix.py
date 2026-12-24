@@ -67,7 +67,7 @@ def test_intake_all_packages_import_and_release_files_exist():
         "CONTRIBUTING.md",
         "requirements.txt",
         "pyproject.toml",
-        "CoinCellSimulator.spec",
+        "EZ-Power-Profiler.spec",
         ".github/workflows/ci.yml",
         ".github/ISSUE_TEMPLATE/bug_report.md",
         ".github/ISSUE_TEMPLATE/feature_request.md",

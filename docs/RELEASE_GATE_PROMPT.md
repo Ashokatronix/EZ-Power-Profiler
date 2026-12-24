@@ -14,7 +14,7 @@ Execute ALL 7 test gates in order:
 1. INTAKE / SMOKE TEST
    - Confirm Python syntax & bytecode compile cleanly across all packages (`compileall`).
    - Confirm every package imports without errors (`app_logging`, `battery`, `config`, `gui`, `hardware`, `simulation`, `storage`, `main`).
-   - Confirm all release files exist (`README.md`, `LICENSE`, `CHANGELOG.md`, `CONTRIBUTING.md`, `requirements.txt`, `pyproject.toml`, `CoinCellSimulator.spec`, `.github/workflows/ci.yml`, `profiles/`).
+   - Confirm all release files exist (`README.md`, `LICENSE`, `CHANGELOG.md`, `CONTRIBUTING.md`, `requirements.txt`, `pyproject.toml`, `EZ-Power-Profiler.spec`, `.github/workflows/ci.yml`, `profiles/`).
    - Confirm `APP_VERSION` in `config/settings.py` matches `pyproject.toml`.
    - Confirm CLI `--help` exits cleanly with code 0.
 

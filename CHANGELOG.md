@@ -10,7 +10,7 @@ This project follows [Semantic Versioning](https://semver.org/).
 - **Documentation:** Added [docs/AUTOMATION_API.md](docs/AUTOMATION_API.md) and [docs/RELEASE_GATE_PROMPT.md](docs/RELEASE_GATE_PROMPT.md).
 - **Automated Release Gate:** Added `scripts/run_release_gate.ps1`, `tests/test_release_gate_matrix.py`, `tests/test_release_regression.py`, `tests/test_ui_responsiveness.py`, `tests/test_cli_backend.py`, and `tests/test_mcp_server.py` (**95 passing tests**).
 - **Live hardware verification:** Validated `cli.py` and `mcp_server.py` on physical Nordic PPK2 (`COM10`, `ppk2-api 0.9.2`) including 1 s DUT-OFF, 2 s DUT-ON, 1 s MCP capture, and 60 s `Panasonic:CR2032` @ `3300 mV` (`6,001,152` samples @ `100.0 kS/s`).
-- **Dark/Light QComboBox SVG chevron assets** (`gui/assets/chevron_down_dark.svg`, `chevron_down_light.svg`), bundled in `CoinCellSimulator.spec`.
+- **Dark/Light QComboBox SVG chevron assets** (`gui/assets/chevron_down_dark.svg`, `chevron_down_light.svg`), bundled in `EZ-Power-Profiler.spec`.
 
 ### Changed
 - **True 60 FPS Data Logger:** Replaced PyQtGraph on Tab 1 with immediate-mode `QPainter` canvases (`gui/live_current_canvas.py`: `LiveCurrentCanvas`, `LiveLogicStrip`, `LiveOverviewStrip`), cutting real-display frame times from `~50–92 ms` to `~15.5 ms` median (`64.4 FPS` headroom) and `offscreen` 1080p noise refresh to `0.08 ms` median.

@@ -34,7 +34,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="CoinCellBatterySimulator",
+    name="EZ-Power-Profiler",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

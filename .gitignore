@@ -226,4 +226,4 @@ __marimo__/
 data/
 
 # Keep the intentional PyInstaller build spec tracked
-!CoinCellSimulator.spec
+!EZ-Power-Profiler.spec
