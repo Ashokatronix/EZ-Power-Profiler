@@ -46,11 +46,11 @@ Open-source, cross-platform (Windows & Linux) **PySide6** desktop application an
 EZ-Power-Profiler/
 ├── main.py                      # GUI entry point (--mock, --theme, --log-level)
 ├── cli.py                       # Headless JSON CLI (exit codes 0/1/2/3, zero GUI)
-├── mcp_server.py                # Stdlib-only stdio MCP server (JSON-RPC 2.0, 9 tools)
+├── mcp_server.py                # Stdlib-only stdio MCP server (JSON-RPC 2.0, 14 tools)
 ├── pyproject.toml               # Project metadata & pytest config
 ├── requirements.txt             # Dependencies
 ├── EZ-Power-Profiler.spec       # PyInstaller packaging spec (bundles profiles & gui/assets)
-├── automation/                  # Shared Qt-free backend service layer for CLI & MCP
+├── automation/                  # Shared Qt-free backend & test-session service for CLI & MCP
 ├── config/                      # App constants, PPK2 limits, persistent settings (default 3300 mV)
 ├── hardware/                    # Abstract controller, PPK2Controller, MockPPK2Controller, QThread worker
 ├── battery/                     # Models, 10-manufacturer catalog, ProfileManager (CSV/JSON/NumPy)
@@ -64,7 +64,7 @@ EZ-Power-Profiler/
 ├── scripts/
 │   └── run_release_gate.ps1     # Single-command compileall + pytest + Gate 6 bench + hygiene check
 ├── docs/                        # User manual, Automation API, profile spec, validation & QA docs
-└── tests/                       # Automated pytest suite (95 tests)
+└── tests/                       # Automated pytest suite (105 tests)
 ```
 
 ---
@@ -112,16 +112,19 @@ python3 main.py --mock
 # Capture 10 s at 3300 mV with 1 s settling warmup (close GUI first for real COM10)
 .\.venv\Scripts\python.exe cli.py capture --port COM10 --duration 10 --voltage-mv 3300 --power-on --pretrigger-s 1.0 --battery Panasonic:CR2032 --out-csv run.csv --out-summary summary.json --pretty
 
+# Concurrent PPK2 + UART test session (mock example; live logs stream to stderr)
+.\.venv\Scripts\python.exe cli.py test-session start --mock --voltage-mv 3300 --duration 10 --out-dir data\eztag_run --label button_wake --pretty
+
 # Run MCP stdio server (for AI development tools)
 .\.venv\Scripts\python.exe mcp_server.py
 ```
 
-See [docs/AUTOMATION_API.md](docs/AUTOMATION_API.md) for Python CI examples and ready-to-paste MCP client configuration.
+See [docs/AUTOMATION_API.md](docs/AUTOMATION_API.md) for Python CI examples, concurrent `test-session` evidence bundles, timing/power-off limitations, and ready-to-paste MCP client configuration. AI coding assistants opening this repository can also read [AGENTS.md](AGENTS.md).
 
 ### Running Automated Tests & Release Gate
 
 ```powershell
-# Single-command release gate on Windows (compileall + 95 tests + Gate 6 benchmark + hygiene)
+# Single-command release gate on Windows (compileall + 105 tests + Gate 6 benchmark + hygiene)
 powershell -ExecutionPolicy Bypass -File .\scripts\run_release_gate.ps1
 
 # Or pytest directly (Windows / Linux)
