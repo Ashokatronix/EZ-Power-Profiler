@@ -2,6 +2,17 @@
 
 Open-source, cross-platform (Windows & Linux) **PySide6** desktop application and **headless CLI / MCP backend** for the **Nordic Semiconductor Power Profiler Kit II (PPK2)** via [`IRNAS/ppk2-api-python`](https://github.com/IRNAS/ppk2-api-python). Profile low-power BLE/IoT devices at **`100.0 kS/s`**, simulate coin-cell battery discharge curves, or run automated power checks from scripts and AI development tools.
 
+![EZ Power Profiler — Dark Theme Data Logger](docs/images/ez_power_profiler_dark.png)
+
+<details>
+<summary><b>Preview Light Theme</b></summary>
+
+![EZ Power Profiler — Light Theme Data Logger](docs/images/ez_power_profiler_light.png)
+
+</details>
+
+*Screenshots captured in `--mock` mode (`MOCK (SIMULATED)`) showing 100.0 kS/s BLE-style bursts, aligned `D0`/`D1` logic traces, overview minimap, and Shift+Drag region statistics (`WIN` vs `SEL`).*
+
 > **Important Hardware & Data Notice**
 > - **DUT power is strictly OFF** on launch and connect. In Manual mode, flip the **Enable power output** slider switch (or press `Alt+P`); it is decoupled from the **Start / Stop** graph recording button. In automated simulations, clicking **Start** applies the validated initial voltage and waits through a `1.0 s` pre-trigger baseline before enabling DUT power in Source Meter mode. **Stop / Completed / Emergency Off / Disconnect** disable DUT power.
 > - Commanded PPK2 **voltage setpoint** is not automatically equal to actual DUT terminal voltage (lead resistance, decoupling, and PPK2 load regulation apply).

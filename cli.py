@@ -50,6 +50,13 @@ from automation.service import (  # noqa: E402
     run_simulation,
     validate_profile,
 )
+from automation.test_session import (  # noqa: E402
+    get_test_session_stats,
+    get_test_session_status,
+    mark_test_session,
+    run_test_session,
+    stop_test_session,
+)
 
 _CANCEL_EVENT = threading.Event()
 
@@ -165,6 +172,52 @@ def _build_parser() -> _JsonArgumentParser:
     p_pval.add_argument("path", type=str, help="Path to CSV or JSON profile file.")
     _add_pretty_arg(p_pval)
 
+    # test-session (EZTag concurrent PPK2 + UART evidence capture)
+    p_ts = sub.add_parser("test-session", help="Run/monitor/stop bounded concurrent PPK2 + UART EZTag test sessions.")
+    ts_sub = p_ts.add_subparsers(dest="ts_command", required=True)
+
+    p_ts_start = ts_sub.add_parser("start", help="Start a bounded concurrent PPK2 + UART test session.")
+    p_ts_start.add_argument("--ppk2-port", type=str, default=None, help="PPK2 serial port (e.g. COM10). Required unless --mock.")
+    p_ts_start.add_argument("--uart-port", type=str, default=None, help="UART serial port (e.g. COM8). Required unless --mock.")
+    p_ts_start.add_argument("--baud", type=int, default=115200, help="UART baudrate (default: 115200).")
+    p_ts_start.add_argument("--voltage-mv", type=int, default=None, help="Source voltage in mV (default from settings: 3300).")
+    p_ts_start.add_argument("--duration", type=float, required=True, help="Bounded capture duration in seconds (max 300).")
+    p_ts_start.add_argument("--out-dir", type=str, required=True, help="Evidence bundle output directory.")
+    p_ts_start.add_argument("--power-on", action="store_true", help="Explicitly command PPK2 DUT output ON (OFF by default).")
+    p_ts_start.add_argument("--pretrigger-s", type=float, default=0.0, help="Optional warmup/settling discard window (seconds).")
+    p_ts_start.add_argument("--label", type=str, default="", help="Optional human label for the test run.")
+    p_ts_start.add_argument("--mock", action="store_true", help="Use synthetic mock PPK2 + UART streams (no real hardware).")
+    _add_pretty_arg(p_ts_start)
+
+    p_ts_status = ts_sub.add_parser("status", help="Read live or final status, recent UART lines, and events.")
+    t_st_grp = p_ts_status.add_mutually_exclusive_group(required=True)
+    t_st_grp.add_argument("--session-dir", type=str, default=None, help="Evidence bundle directory.")
+    t_st_grp.add_argument("--session-id", type=str, default=None, help="Active session ID.")
+    p_ts_status.add_argument("--tail", type=int, default=20, help="Number of recent UART lines/events to return.")
+    _add_pretty_arg(p_ts_status)
+
+    p_ts_mark = ts_sub.add_parser("mark", help="Record a manual user action note (e.g. button press, phone action).")
+    t_mk_grp = p_ts_mark.add_mutually_exclusive_group(required=True)
+    t_mk_grp.add_argument("--session-dir", type=str, default=None, help="Evidence bundle directory.")
+    t_mk_grp.add_argument("--session-id", type=str, default=None, help="Active session ID.")
+    p_ts_mark.add_argument("--text", type=str, required=True, help="Note text describing manual action.")
+    _add_pretty_arg(p_ts_mark)
+
+    p_ts_stop = ts_sub.add_parser("stop", help="Request clean stop and report PPK2 power-off command result.")
+    t_sp_grp = p_ts_stop.add_mutually_exclusive_group(required=True)
+    t_sp_grp.add_argument("--session-dir", type=str, default=None, help="Evidence bundle directory.")
+    t_sp_grp.add_argument("--session-id", type=str, default=None, help="Active session ID.")
+    p_ts_stop.add_argument("--timeout-s", type=float, default=5.0, help="Max seconds to wait for summary.json.")
+    _add_pretty_arg(p_ts_stop)
+
+    p_ts_stats = ts_sub.add_parser("stats", help="Compute duration, avg/min/max/p95 current, and charge for a time range.")
+    t_sa_grp = p_ts_stats.add_mutually_exclusive_group(required=True)
+    t_sa_grp.add_argument("--session-dir", type=str, default=None, help="Evidence bundle directory.")
+    t_sa_grp.add_argument("--session-id", type=str, default=None, help="Active session ID.")
+    p_ts_stats.add_argument("--t-start", type=float, default=None, help="Slice start time (seconds).")
+    p_ts_stats.add_argument("--t-end", type=float, default=None, help="Slice end time (seconds).")
+    _add_pretty_arg(p_ts_stats)
+
     return parser
 
 
@@ -239,6 +292,52 @@ def main(argv: list[str] | None = None) -> int:
                 result = list_profiles()
             else:
                 result = validate_profile(path=args.path)
+        elif args.command == "test-session":
+            if args.ts_command == "start":
+                def _stream_to_stderr(line: str) -> None:
+                    sys.stderr.write(line + "\n")
+                    sys.stderr.flush()
+
+                result = run_test_session(
+                    ppk2_port=args.ppk2_port,
+                    uart_port=args.uart_port,
+                    voltage_mv=args.voltage_mv,
+                    duration_s=args.duration,
+                    out_dir=args.out_dir,
+                    baudrate=args.baud,
+                    power_on=bool(args.power_on),
+                    pretrigger_s=args.pretrigger_s,
+                    mock=bool(args.mock),
+                    label=args.label,
+                    cancel_event=_CANCEL_EVENT,
+                    on_live=_stream_to_stderr,
+                )
+            elif args.ts_command == "status":
+                result = get_test_session_status(
+                    session_dir=args.session_dir,
+                    session_id=args.session_id,
+                    tail=args.tail,
+                )
+            elif args.ts_command == "mark":
+                result = mark_test_session(
+                    text=args.text,
+                    session_dir=args.session_dir,
+                    session_id=args.session_id,
+                    source="cli_user",
+                )
+            elif args.ts_command == "stop":
+                result = stop_test_session(
+                    session_dir=args.session_dir,
+                    session_id=args.session_id,
+                    timeout_s=args.timeout_s,
+                )
+            else:
+                result = get_test_session_stats(
+                    session_dir=args.session_dir,
+                    session_id=args.session_id,
+                    t_start_s=args.t_start,
+                    t_end_s=args.t_end,
+                )
         else:
             _emit_json(
                 {

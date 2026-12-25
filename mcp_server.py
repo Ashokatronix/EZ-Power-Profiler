@@ -60,6 +60,14 @@ from automation.service import (  # noqa: E402
     run_simulation,
     validate_profile,
 )
+from automation.test_session import (  # noqa: E402
+    get_test_session_stats,
+    get_test_session_status,
+    mark_test_session,
+    shutdown_all_active_test_sessions,
+    start_test_session_async,
+    stop_test_session,
+)
 from config.settings import APP_VERSION  # noqa: E402
 
 _SUPPORTED_PROTOCOL_VERSION = "2024-11-05"
@@ -227,6 +235,87 @@ _TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "ppk2_test_session_start",
+        "description": (
+            "Start a bounded background EZTag test session capturing PPK2 current and UART concurrently. "
+            "Returns immediately with session_id and out_dir so you can poll ppk2_test_session_status, "
+            "record manual button/phone actions via ppk2_test_session_mark, and stop via ppk2_test_session_stop. "
+            "DUT power stays OFF unless power_on=true is explicitly passed. Close the GUI before using real ports, "
+            "or pass mock=true for offline testing. Power-off command success never proves the DUT rail is 0 V."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ppk2_port": {"type": "string", "description": "PPK2 serial port (e.g., COM10). Required unless mock=true."},
+                "uart_port": {"type": "string", "description": "UART serial port (e.g., COM8). Required unless mock=true."},
+                "baudrate": {"type": "integer", "minimum": 1, "default": 115200},
+                "voltage_mv": {"type": "integer", "description": "Source voltage in integer mV (default from settings: 3300)."},
+                "duration_s": {"type": "number", "exclusiveMinimum": 0, "maximum": _MAX_CAPTURE_DURATION_S},
+                "out_dir": {"type": "string", "description": "Evidence bundle output directory."},
+                "power_on": {"type": "boolean", "default": False, "description": "Explicitly command PPK2 DUT output ON."},
+                "pretrigger_s": {"type": "number", "minimum": 0, "maximum": _MAX_PRETRIGGER_S, "default": 0.0},
+                "label": {"type": "string", "default": ""},
+                "mock": {"type": "boolean", "default": False},
+            },
+            "required": ["duration_s", "out_dir"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ppk2_test_session_status",
+        "description": "Return live or final test-session status, recent UART lines, events, errors, and power-off command result.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
+                "session_dir": {"type": "string"},
+                "tail": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ppk2_test_session_mark",
+        "description": "Record a manual user action note (e.g. button press or phone action) into the active test session.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
+                "session_dir": {"type": "string"},
+                "text": {"type": "string", "description": "Description of the manual action."},
+            },
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ppk2_test_session_stop",
+        "description": "Stop an active test session cleanly, command PPK2 output OFF, and return the summary/shutdown report.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
+                "session_dir": {"type": "string"},
+                "timeout_s": {"type": "number", "minimum": 0.5, "maximum": 30.0, "default": 5.0},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ppk2_test_session_stats",
+        "description": "Compute duration, avg/min/max/p95 current, and charge for a selected time window from raw evidence.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string"},
+                "session_dir": {"type": "string"},
+                "t_start_s": {"type": "number"},
+                "t_end_s": {"type": "number"},
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -365,6 +454,54 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             raise ValidationAutomationError("missing_argument", "Parameter 'path' is required.")
         return validate_profile(path=str(arguments["path"]))
 
+    if name == "ppk2_test_session_start":
+        if "duration_s" not in arguments or "out_dir" not in arguments:
+            raise ValidationAutomationError("missing_argument", "Parameters 'duration_s' and 'out_dir' are required.")
+        return start_test_session_async(
+            ppk2_port=arguments.get("ppk2_port"),
+            uart_port=arguments.get("uart_port"),
+            baudrate=int(arguments.get("baudrate", 115200)),
+            voltage_mv=arguments.get("voltage_mv"),
+            duration_s=float(arguments["duration_s"]),
+            out_dir=str(arguments["out_dir"]),
+            power_on=bool(arguments.get("power_on", False)),
+            pretrigger_s=float(arguments.get("pretrigger_s", 0.0)),
+            mock=bool(arguments.get("mock", False)),
+            label=str(arguments.get("label", "")),
+        )
+
+    if name == "ppk2_test_session_status":
+        return get_test_session_status(
+            session_dir=arguments.get("session_dir"),
+            session_id=arguments.get("session_id"),
+            tail=int(arguments.get("tail", 20)),
+        )
+
+    if name == "ppk2_test_session_mark":
+        if "text" not in arguments:
+            raise ValidationAutomationError("missing_argument", "Parameter 'text' is required.")
+        return mark_test_session(
+            text=str(arguments["text"]),
+            session_dir=arguments.get("session_dir"),
+            session_id=arguments.get("session_id"),
+            source="mcp_assistant",
+        )
+
+    if name == "ppk2_test_session_stop":
+        return stop_test_session(
+            session_dir=arguments.get("session_dir"),
+            session_id=arguments.get("session_id"),
+            timeout_s=float(arguments.get("timeout_s", 5.0)),
+        )
+
+    if name == "ppk2_test_session_stats":
+        return get_test_session_stats(
+            session_dir=arguments.get("session_dir"),
+            session_id=arguments.get("session_id"),
+            t_start_s=arguments.get("t_start_s"),
+            t_end_s=arguments.get("t_end_s"),
+        )
+
     raise ValidationAutomationError("unknown_tool", f"Unknown tool: '{name}'.", details={"tool": name})
 
 
@@ -477,6 +614,7 @@ def main() -> int:
             _handle_request(msg)
     finally:
         _CANCEL_EVENT.set()
+        shutdown_all_active_test_sessions("MCP server shutting down (EOF/signal)")
     return 0
 
 
