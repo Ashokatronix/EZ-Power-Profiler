@@ -353,6 +353,17 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
         _emit_json(result, pretty=pretty)
+        if result.get("ok") is False:
+            err_code = str((result.get("error") or {}).get("code", ""))
+            if err_code in (
+                "device_busy_or_missing",
+                "uart_port_busy_or_missing",
+                "ppk2_port_busy",
+                "port_conflict",
+                "device_disconnected",
+            ):
+                return 3
+            return 1
         return 0
     except AutomationError as exc:
         _emit_json(exc.to_dict(), pretty=pretty)

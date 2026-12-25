@@ -82,9 +82,16 @@ def test_cli_test_session_concurrent_capture_evidence_and_slice_stats(tmp_path: 
     ):
         assert Path(summary["files"][key]).exists(), f"Missing evidence file: {key}"
 
-    # Verify raw binary sample count matches summary
+    # Verify raw binary sample count matches summary and full-run p95 matches raw file exactly
     raw_arr = np.fromfile(out_dir / "samples_raw.f32", dtype="<f4")
     assert raw_arr.size == summary["sample_count"]
+    assert summary["p95_method"] == "exact_full_run"
+    assert summary["p95_covers_full_run"] is True
+    assert summary["p95_sample_count"] == raw_arr.size
+    assert summary["p95_ua"] == pytest.approx(float(np.percentile(raw_arr, 95)), abs=1e-2)
+    # Verify honest host-generated sample-index disclosure
+    assert summary["integrity"]["sample_index_source"] == "host_decoded_byte_count"
+    assert summary["integrity"]["hardware_sample_loss_detectable"] is False
 
     # CLI status reads completed bundle cleanly
     rc_st, st, _ = _run_cli("test-session", "status", "--session-dir", str(out_dir), "--tail", "5")
@@ -227,6 +234,8 @@ def test_test_session_reports_power_off_failure_uart_error_and_sample_gap(tmp_pa
         uart_factory=lambda p, b, m: _FailingUART(p, b, m),
     )
     summary = runner.run()
+    assert summary["ok"] is False
+    assert "error" in summary and summary["error"]["code"]
     assert summary["shutdown"]["attempted"] is True
     assert summary["shutdown"]["succeeded"] is False
     assert "Simulated PPK2 USB power-off failure" in (summary["shutdown"]["error"] or "")
@@ -234,6 +243,39 @@ def test_test_session_reports_power_off_failure_uart_error_and_sample_gap(tmp_pa
     assert summary["integrity"]["suspected_gap_count"] >= 1
     assert any(e["source"] == "uart" for e in summary["integrity"]["errors"])
     assert any(e["code"] == "power_command_failed" for e in summary["integrity"]["errors"])
+    # Status query succeeds (ok=True) while explicitly flagging session_ok=False!
+    st = ts.get_test_session_status(session_dir=str(tmp_path / "err_run"))
+    assert st["ok"] is True and st["session_ok"] is False
+
+
+def test_compute_summary_p95_strided_covers_tail_not_just_first_chunk(tmp_path: Path, monkeypatch):
+    """Above _EXACT_SUMMARY_P95_LIMIT, p95 must stride evenly across the entire file instead of truncating."""
+    raw_path = tmp_path / "samples_raw.f32"
+    # First half: 10 uA; second half: 1000 uA -> truncating to first half would wrongly yield 10 uA!
+    arr = np.concatenate([np.full(500, 10.0, dtype="<f4"), np.full(500, 1000.0, dtype="<f4")])
+    arr.tofile(raw_path)
+    monkeypatch.setattr(ts, "_EXACT_SUMMARY_P95_LIMIT", 200)
+    monkeypatch.setattr(ts, "_STRIDED_P95_TARGET_SAMPLES", 100)
+    p95_val, method, used_n, covers_full = ts._compute_summary_p95(raw_path, int(arr.size))
+    assert method == "strided_full_run_estimate"
+    assert covers_full is False
+    assert used_n >= 100
+    assert p95_val == pytest.approx(1000.0, abs=1.0)
+
+
+def test_cli_non_zero_exit_code_when_test_session_fails(tmp_path: Path):
+    """CLI test-session start must exit non-zero (never 0) when ok is False (e.g., busy/missing port)."""
+    rc, data, _ = _run_cli(
+        "test-session", "start",
+        "--ppk2-port", "COM_NOT_REAL_98",
+        "--uart-port", "COM_NOT_REAL_99",
+        "--voltage-mv", "3300",
+        "--duration", "0.2",
+        "--out-dir", str(tmp_path / "fail_cli"),
+    )
+    assert rc == 3
+    assert data["ok"] is False
+    assert "error" in data
 
 
 def test_test_session_external_stop_and_mark_files(tmp_path: Path):

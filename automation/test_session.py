@@ -54,10 +54,21 @@ _MARK_QUEUE_FILENAME = "marks.incoming.jsonl"
 TIMING_AND_MODEL_LIMITATIONS: tuple[str, ...] = (
     "UART timestamps reflect host OS serial arrival time, NOT firmware event time; USB buffering and OS scheduling add variable latency.",
     "Host-buffered PPK2 sample batches do not prove microsecond trigger timing or exact edge alignment with UART lines.",
+    "sample_start_index is generated on the host from decoded byte counts (the PPK2 USB stream does not carry hardware frame sequence numbers), so a clean gap report cannot prove no hardware/USB samples were dropped.",
     "PPK2 Source Meter voltage settings and generic SOC curves do not reproduce real coin-cell voltage sag, internal resistance, or pulse recovery.",
     "Commanding PPK2 output OFF does not prove the DUT rail is actually 0 V; programmer/SWD/UART backfeed or bulk capacitors can keep the rail powered. Verify physically with a DMM or oscilloscope.",
     "Flashing/programming, button presses, and phone/BLE actions remain manual; do not treat host-side pulse detection as hardware-timed power cuts.",
 )
+
+_EXACT_SUMMARY_P95_LIMIT = 10_000_000
+_STRIDED_P95_TARGET_SAMPLES = 1_000_000
+_BUSY_OR_DISCONNECT_CODES = frozenset({
+    "device_busy_or_missing",
+    "uart_port_busy_or_missing",
+    "ppk2_port_busy",
+    "port_conflict",
+    "device_disconnected",
+})
 
 # Registry guarding active sessions and exclusive PPK2 / UART port ownership within this process.
 _REGISTRY_LOCK = threading.Lock()
@@ -240,7 +251,7 @@ class TestSessionRunner:
             "succeeded": None,
             "error": None,
             "dut_rail_physically_verified_off": False,
-            "warning": TIMING_AND_MODEL_LIMITATIONS[3],
+            "warning": TIMING_AND_MODEL_LIMITATIONS[4],
         }
         self._ports_reserved = False
         self._hw_lock_held = False
@@ -597,8 +608,6 @@ class TestSessionRunner:
         expected_next_idx: Optional[int] = None
         captured_elapsed_s = 0.0
         batch_idx = 0
-        p95_chunks: list[np.ndarray] = []
-        p95_stored = 0
 
         try:
             self._state = "running"
@@ -768,9 +777,6 @@ class TestSessionRunner:
                                 max_ua = b_max
                             dt_per_s = dt_batch / max(1, i_arr.size)
                             charge_uAs += float(np.sum(np.maximum(0.0, fin))) * dt_per_s
-                            if p95_stored + total_count_fin <= 2_000_000:
-                                p95_chunks.append(fin.copy())
-                                p95_stored += total_count_fin
 
                         if d_arr.size:
                             dig_mask |= int(np.bitwise_or.reduce(d_arr))
@@ -836,52 +842,70 @@ class TestSessionRunner:
             host_elapsed = max(0.0, time.monotonic() - self._started_mono)
             crystal_elapsed = (total_count / last_rate_hz) if last_rate_hz > 0 and total_count > 0 else 0.0
             avg_ua = (sum_ua / total_count) if total_count > 0 else 0.0
-            p95_ua = float(np.percentile(np.concatenate(p95_chunks), 95)) if p95_chunks else avg_ua
+            p95_ua, p95_method, p95_sample_count, p95_covers_full = _compute_summary_p95(
+                self.samples_raw_path, total_count, fallback_ua=avg_ua
+            )
             charge_uah = charge_uAs / 3600.0
             energy_uwh = charge_uah * (self.config.voltage_mv / 1000.0)
             host_vs_crystal_delta = abs(host_elapsed - float(self.config.pretrigger_s) - crystal_elapsed) if crystal_elapsed > 0 else None
             alignment_uncertain = True  # host-buffered PPK2 + OS UART timestamps never guarantee exact edge sync
 
-            summary = _ok(
-                session_id=self.session_id,
-                label=self.config.label,
-                state=final_state,
-                stop_reason=self._stop_reason,
-                out_dir=str(self.out_dir),
-                ppk2_port=self.config.ppk2_port,
-                uart_port=self.config.uart_port,
-                baudrate=self.config.baudrate,
-                voltage_mv=self.config.voltage_mv,
-                power_on_requested=self.config.power_on,
-                is_simulated=self.config.mock,
-                started_at_utc=self._started_utc,
-                ended_at_utc=self._ended_utc,
-                requested_duration_s=self.config.duration_s,
-                pretrigger_s=self.config.pretrigger_s,
-                host_duration_s=round(host_elapsed, 4),
-                captured_duration_s=round(captured_elapsed_s, 6),
-                sample_count=int(total_count),
-                sample_rate_hz=round(last_rate_hz, 2),
-                avg_ua=round(avg_ua, 4),
-                max_ua=round(max_ua if math.isfinite(max_ua) else 0.0, 4),
-                min_ua=round(min_ua if math.isfinite(min_ua) else 0.0, 4),
-                p95_ua=round(p95_ua, 4),
-                charge_uah=round(charge_uah, 6),
-                energy_uwh=round(energy_uwh, 6),
-                digital_activity_mask=int(dig_mask),
-                uart_line_count=int(self._uart_line_count),
-                power_commands=list(self._power_commands),
-                shutdown=dict(self._power_off_info),
-                integrity={
+            power_off_failed = (
+                bool(self._power_off_info["attempted"])
+                and self._power_off_info["succeeded"] is False
+            )
+            session_ok = (
+                final_state in ("completed", "stopped")
+                and len(self._errors) == 0
+                and not power_off_failed
+            )
+
+            summary: dict[str, Any] = {
+                "ok": session_ok,
+                "session_id": self.session_id,
+                "label": self.config.label,
+                "state": final_state,
+                "stop_reason": self._stop_reason,
+                "out_dir": str(self.out_dir),
+                "ppk2_port": self.config.ppk2_port,
+                "uart_port": self.config.uart_port,
+                "baudrate": self.config.baudrate,
+                "voltage_mv": self.config.voltage_mv,
+                "power_on_requested": self.config.power_on,
+                "is_simulated": self.config.mock,
+                "started_at_utc": self._started_utc,
+                "ended_at_utc": self._ended_utc,
+                "requested_duration_s": self.config.duration_s,
+                "pretrigger_s": self.config.pretrigger_s,
+                "host_duration_s": round(host_elapsed, 4),
+                "captured_duration_s": round(captured_elapsed_s, 6),
+                "sample_count": int(total_count),
+                "sample_rate_hz": round(last_rate_hz, 2),
+                "avg_ua": round(avg_ua, 4),
+                "max_ua": round(max_ua if math.isfinite(max_ua) else 0.0, 4),
+                "min_ua": round(min_ua if math.isfinite(min_ua) else 0.0, 4),
+                "p95_ua": round(p95_ua, 4),
+                "p95_method": p95_method,
+                "p95_sample_count": int(p95_sample_count),
+                "p95_covers_full_run": bool(p95_covers_full),
+                "charge_uah": round(charge_uah, 6),
+                "energy_uwh": round(energy_uwh, 6),
+                "digital_activity_mask": int(dig_mask),
+                "uart_line_count": int(self._uart_line_count),
+                "power_commands": list(self._power_commands),
+                "shutdown": dict(self._power_off_info),
+                "integrity": {
                     "suspected_sample_gaps": list(self._suspected_gaps),
                     "suspected_gap_count": len(self._suspected_gaps),
+                    "sample_index_source": "host_decoded_byte_count",
+                    "hardware_sample_loss_detectable": False,
                     "host_vs_crystal_delta_s": round(host_vs_crystal_delta, 4) if host_vs_crystal_delta is not None else None,
                     "alignment_uncertain": alignment_uncertain,
                     "error_count": len(self._errors),
                     "errors": list(self._errors),
                 },
-                timing_and_model_limitations=list(TIMING_AND_MODEL_LIMITATIONS),
-                files={
+                "timing_and_model_limitations": list(TIMING_AND_MODEL_LIMITATIONS),
+                "files": {
                     "config": str(self.config_path),
                     "samples_raw_f32": str(self.samples_raw_path),
                     "digital_raw_u8": str(self.digital_raw_path),
@@ -892,7 +916,28 @@ class TestSessionRunner:
                     "status": str(self.status_path),
                     "summary": str(self.summary_path),
                 },
-            )
+            }
+            if not session_ok:
+                if self._errors:
+                    first_err = self._errors[0]
+                    err_code = str(first_err.get("code", "session_failed"))
+                    err_msg = str(first_err.get("message", self._stop_reason or "Test session failed"))
+                elif power_off_failed:
+                    err_code = "power_off_failed"
+                    err_msg = str(self._power_off_info.get("error") or "PPK2 power-off command failed")
+                else:
+                    err_code = "session_failed"
+                    err_msg = self._stop_reason or f"Session ended in state '{final_state}'"
+                summary["error"] = {
+                    "code": err_code,
+                    "message": err_msg,
+                    "details": {
+                        "state": final_state,
+                        "error_count": len(self._errors),
+                        "power_off_succeeded": self._power_off_info["succeeded"],
+                        "dut_rail_physically_verified_off": False,
+                    },
+                }
             self._final_summary = summary
             self._log_event(
                 "session_finished",
@@ -905,6 +950,42 @@ class TestSessionRunner:
             self._done_event.set()
 
         return self._final_summary or summary
+
+
+def _compute_summary_p95(
+    raw_path: Path,
+    total_count: int,
+    fallback_ua: float = 0.0,
+) -> tuple[float, str, int, bool]:
+    """Compute p95 across the entire saved raw file (exact up to 10M samples, even stride above).
+
+    Returns (p95_ua, method, sample_count_used, covers_full_run).
+    """
+    if total_count <= 0 or not raw_path.exists():
+        return fallback_ua, "no_samples", 0, False
+    try:
+        file_bytes = raw_path.stat().st_size
+        n_total = file_bytes // 4
+        if n_total <= 0:
+            return fallback_ua, "no_samples", 0, False
+        if n_total <= _EXACT_SUMMARY_P95_LIMIT:
+            arr = np.fromfile(raw_path, dtype="<f4")
+            fin = arr[np.isfinite(arr)]
+            if fin.size == 0:
+                return fallback_ua, "no_finite_samples", 0, False
+            return float(np.percentile(fin, 95)), "exact_full_run", int(fin.size), True
+        # Above 10M samples (>100 s @ 100 kS/s), stride evenly across the ENTIRE file
+        # (never bias toward only the first 2M samples).
+        mm = np.memmap(raw_path, dtype="<f4", mode="r", shape=(n_total,))
+        stride = max(1, n_total // _STRIDED_P95_TARGET_SAMPLES)
+        sample = np.asarray(mm[::stride], dtype=np.float64)
+        fin = sample[np.isfinite(sample)]
+        del mm
+        if fin.size == 0:
+            return fallback_ua, "no_finite_samples", 0, False
+        return float(np.percentile(fin, 95)), "strided_full_run_estimate", int(fin.size), False
+    except OSError:
+        return fallback_ua, "read_error_fallback", 0, False
 
 
 # --------------------------------------------------------------------------- Public API
@@ -1065,6 +1146,11 @@ def get_test_session_status(
     if "recent_events" in data and isinstance(data["recent_events"], list):
         data["recent_events"] = data["recent_events"][-t_n:]
     data["ok"] = True
+    data["session_ok"] = (
+        data.get("state") != "error"
+        and int(data.get("error_count", 0)) == 0
+        and (data.get("power_off_command") or {}).get("succeeded") is not False
+    )
     return data
 
 
@@ -1232,6 +1318,8 @@ def get_test_session_stats(
         min_ua=round(min_ua, 4),
         max_ua=round(max_ua, 4),
         p95_ua=round(p95_ua, 4),
+        p95_method="exact_slice",
+        p95_sample_count=int(fin.size),
         charge_uah=round(charge_uah, 6),
         energy_uwh=round(energy_uwh, 6),
         alignment_uncertain=True,

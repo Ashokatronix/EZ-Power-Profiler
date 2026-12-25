@@ -559,7 +559,8 @@ def _handle_request(msg: dict[str, Any]) -> None:
         _CANCEL_EVENT.clear()
         try:
             payload = _dispatch_tool(tool_name, tool_args)
-            _send_result(msg_id, _tool_response(payload, is_error=False))
+            is_err = payload.get("ok") is False
+            _send_result(msg_id, _tool_response(payload, is_error=is_err))
         except AutomationError as exc:
             _send_result(msg_id, _tool_response(exc.to_dict(), is_error=True))
         except (TypeError, ValueError) as exc:

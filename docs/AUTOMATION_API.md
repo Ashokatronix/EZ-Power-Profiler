@@ -171,12 +171,13 @@ Designed for interactive firmware testing where flashing, button presses, and ph
 | `uart.log` / `uart.jsonl` | Timestamped UART output (human-readable + structured JSONL). |
 | `events.jsonl` | Chronological events: start, port open, voltage set, power commands, manual `user_mark`, `sample_gap_suspected`, errors, stop, cleanup. |
 | `status.json` | Atomically updated live status snapshot (`state`, counts, recent UART/events, errors, power-off status). |
-| `summary.json` | Final totals, `power_commands`, `shutdown` report, `integrity` (`suspected_sample_gaps`, `host_vs_crystal_delta_s`, `alignment_uncertain`), and limitations. |
+| `summary.json` | Final totals (`p95_method`, `p95_sample_count`, `p95_covers_full_run` — exact across the full saved file up to 10M samples, even stride above), `ok` (`false` if any capture/UART/power-off error occurred; CLI exits non-zero and MCP sets `isError: true`), `power_commands`, `shutdown` report, `integrity` (`suspected_sample_gaps`, `sample_index_source`, `hardware_sample_loss_detectable`, `host_vs_crystal_delta_s`, `alignment_uncertain`), and limitations. |
 
 ### Timing, Power-Off & Modeling Limitations (Read Carefully)
 
 - **UART arrival time ≠ firmware event time:** Host OS USB buffering and scheduling add variable latency.
 - **Host-buffered PPK2 samples do not prove µs trigger timing:** Exact cross-correlation between a UART character and a short current pulse is always marked `alignment_uncertain: true`.
+- **Host-generated sample indices:** `sample_start_index` is incremented on the host from decoded byte counts (`integrity.sample_index_source: "host_decoded_byte_count"`, `integrity.hardware_sample_loss_detectable: false`). The PPK2 USB stream does not embed hardware frame sequence numbers, so a clean gap report cannot prove no hardware/USB samples were dropped.
 - **PPK2 source setting / generic SOC curve ≠ real coin cell:** Does not reproduce CR2032 internal resistance voltage sag, temperature derating, or pulse recovery.
 - **Power-off command ≠ verified 0 V rail:** `summary.json` reports `shutdown.attempted`, `shutdown.succeeded`, and `shutdown.dut_rail_physically_verified_off: false`. Programmer/SWD/UART backfeed or bulk capacitors can keep the DUT rail powered—verify physically with a DMM or oscilloscope.
 - **Manual boundaries & extra hardware needed:**
