@@ -118,7 +118,15 @@ def test_cli_test_session_concurrent_capture_evidence_and_slice_stats(tmp_path: 
     assert rc_bad == 2 and bad["error"]["code"] == "invalid_slice_bounds"
 
 
-def test_test_session_port_conflicts_and_unsafe_voltage(tmp_path: Path):
+def test_test_session_port_conflicts_and_unsafe_voltage(tmp_path: Path, monkeypatch):
+    # Verify port normalization handles Windows COM names case-insensitively on all OSes
+    # while keeping POSIX /dev/tty* paths case-sensitive.
+    assert ts._norm_port("COM10") == ts._norm_port("com10")
+    monkeypatch.setattr(ts.os, "name", "posix")
+    assert ts._norm_port("COM10") == ts._norm_port("com10")
+    assert ts._norm_port("/dev/ttyACM0") != ts._norm_port("/dev/ttyacm0")
+    monkeypatch.undo()
+
     # Same PPK2 & UART port rejected
     with pytest.raises(ValidationAutomationError) as exc_same:
         ts.run_test_session(

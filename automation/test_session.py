@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import threading
 import time
 import uuid
@@ -82,9 +83,14 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_WIN_COM_PORT_RE = re.compile(r"com\d+", re.IGNORECASE)
+
+
 def _norm_port(port: str) -> str:
     cleaned = str(port).strip()
-    return cleaned.upper() if os.name == "nt" else cleaned
+    if os.name == "nt" or _WIN_COM_PORT_RE.fullmatch(cleaned):
+        return cleaned.upper()
+    return cleaned
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
